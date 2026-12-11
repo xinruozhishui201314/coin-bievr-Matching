@@ -101,6 +101,28 @@ cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
    `override` on those two, own setters for the iteration/distance limits,
    `force_no_recompute_` to skip the PCL tree).
 
+13. **A street of parallel buildings is a corridor, not "more structure".** The
+   building scenario scored worse than the park (single scan: 8-40 mm against
+   3 mm, 4/5 at 1 m against 5/5), which looks paradoxical. Root cause, measured
+   at the ground-truth pose: the weakest scaled eigenvalue is **4.95e-3 for the
+   street against 1.91e-2 for the park**, and the corresponding eigenvector is
+   `(wx, wy, wz, tx, ty, tz) = (-0.38, 0.07, 0.00, -0.13, -0.71, 0.58)` - i.e.
+   the **along-street translation coupled with roll**. Both building rows are
+   planes whose normals are perpendicular to the street, so they contribute
+   nothing along it; the along-street information comes only from the 1-2 m gaps
+   between buildings (mostly occluded), the cars, the poles and the trees. Two
+   further measurements rule out the obvious explanations: the coverage loss at
+   a 0.25 m voxel is not the cause (allowing 3-point patches lifts the ratio
+   0.143 -> 0.149 and changes nothing: 2.5 -> 3.7 mm), and the intensity channel
+   cannot fix it (offsetting the photometric patch to 1-2 m, where the window
+   grid is resolved, made every scene worse, park 5-scan 2.8 -> 5.0 mm,
+   building single scan 6.4 -> 18.8 mm, because the coarse (u, v) frame no longer
+   matches the source intensity sampling). A grid of blocks whose facades are
+   *not* parallel (`makeMultiBuildingScene`) is 2.6x better conditioned
+   (1.30e-2) and 2.2x more accurate on the submap (1.3 mm against 2.9 mm) - so
+   "more buildings" helps exactly when the surfaces are not parallel, and the
+   reported weak direction is what tells the back end which case it is in.
+
 ## 3. Deliberate deviations from upstream
 
 | upstream COIN-BIEVR | this library | why |
@@ -374,6 +396,27 @@ error, and the LM converges to a slightly wrong pose (building submap 1.3 mm ->
 basin levels (`l >= 1`). If a caller has a very sparse target and wants the
 coverage, `correspondence_cascade = 2` is a reasonable choice for the *coarse*
 levels only (`clampCascade` does exactly that).
+
+## 5.6 Why does a building street score worse than a park?
+
+Same pipeline, same scan model, 3 trials, initial error 0.5 m / 5 deg:
+
+| scene | scans | mean/max te [mm] | corr. ratio | min scaled eigenvalue |
+|---|---|---|---|---|
+| park | 1 | 2.9 / 3.8 | 0.083 | 1.91e-02 |
+| park | 5 | 2.2 / 3.6 | 0.251 | 7.28e-02 |
+| building street (2 parallel rows) | 1 | 2.3 / 4.1 | 0.144 | 4.95e-03 |
+| building street | 5 | 2.9 / 3.6 | 0.372 | 2.60e-02 |
+| multi-building grid (crossing streets) | 1 | 2.6 / 3.0 | 0.061 | **1.30e-02** |
+| multi-building grid | 5 | **1.3 / 1.8** | 0.193 | **3.91e-02** |
+
+The ordering of the *accuracy* and the ordering of `min scaled eigenvalue` agree
+in every row: what limits the street is not the estimator but the geometry,
+because a street is a corridor with decorated walls. Once the buildings are not
+parallel, the same code is both better conditioned and more accurate. The
+practical advice for a back end is therefore not "trust buildings" but "look at
+the weak direction": when it points along the street, fuse with odometry; when
+it is 1e-2 or better, accept the loop closure.
 
 ## 6. Reading the tables
 

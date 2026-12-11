@@ -558,6 +558,31 @@ TEST(search_is_skipped_when_disabled) {
   CHECK(outcome.result.num_hypotheses == 1);
 }
 
+// A street with two *parallel* rows of buildings is observationally a corridor
+// along its axis: every facade normal is perpendicular to the street, so the
+// along-street translation is barely constrained. A block of buildings on a grid
+// (streets crossing in both directions) must be measurably better conditioned.
+// This is the quantitative form of "more buildings should be more accurate" -
+// true only when their facades are not mutually parallel.
+TEST(multi_building_is_better_conditioned_than_a_parallel_street) {
+  const scene::Scene street = scene::makeBuildingScene(2, 50.0);
+  const scene::Scene multi = scene::makeMultiBuildingScene(4, 26.0);
+  const scene::ScanPair street_pair = makePair(street, 1);
+  const scene::ScanPair multi_pair = makePair(multi, 1);
+
+  const RunOutcome a = runOn(street_pair, bievr::PipelineConfig(), street_pair.T_target_source);
+  const RunOutcome b = runOn(multi_pair, bievr::PipelineConfig(), multi_pair.T_target_source);
+
+  // Smallest scaled eigenvalue = strength of the weakest direction.
+  const double street_min = a.result.degeneracy_eigenvalues(0);
+  const double multi_min = b.result.degeneracy_eigenvalues(0);
+  CHECK(street_min > 0.0);
+  CHECK(multi_min > 1.5 * street_min);
+  // ... and both are usable registrations at the exact pose.
+  CHECK(a.error.translation < 0.05);
+  CHECK(b.error.translation < 0.05);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

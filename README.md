@@ -64,6 +64,13 @@ reg.align(prior);                   // Eigen::Isometry3d
 | building block | single scan | 1.0 m / 10 deg | 4/5 | 223 mm (1 failure) |
 | building block, prior 3 m / 15 deg, search on | 5-scan submap | 3 m / 15 deg | 2/2 | 6.0 mm |
 
+A street with two parallel building rows is observationally a corridor along its
+axis (weakest scaled eigenvalue 4.9e-3 against 1.9e-2 for the park); a grid of
+non-parallel blocks is 2.6x better conditioned (1.3e-2) and twice as accurate on
+a submap (1.3 mm). `docs/REVIEW.md` section 5.6 explains why "more buildings"
+only helps when the facades are not parallel, with the measured attempts that did
+*not* help.
+
 Full tables (including the deliberately degenerate corridor and open-field
 scenes, timings and diagnostics): [docs/REVIEW.md](docs/REVIEW.md).
 Runtime: 0.8-1.2 s per scan-to-scan alignment, 1.3-1.8 s for a 5-scan submap,

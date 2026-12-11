@@ -52,7 +52,12 @@ Solver::Solver(const VoxelMap& map, const Matrix3X& source,
 
 Solver::Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
                const std::vector<double>* source_intensities, const SolverConfig& config)
-    : maps_(maps), config_(config) {
+    : Solver(maps, std::vector<const VoxelMap*>{}, source, source_intensities, config) {}
+
+Solver::Solver(const std::vector<const VoxelMap*>& maps,
+               const std::vector<const VoxelMap*>& intensity_maps, const Matrix3X& source,
+               const std::vector<double>* source_intensities, const SolverConfig& config)
+    : maps_(maps), intensity_maps_(intensity_maps), config_(config) {
   // Optional safety thinning of the source cloud, keeping the intensity channel
   // index aligned with the points.
   const Eigen::Index n = source.cols();
@@ -209,23 +214,58 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
         source_ranges_[static_cast<size_t>(i)] > config_.intensity_max_range) {
       continue;
     }
+    // 4a) Photometric correspondence: prefer a *coarser* patch, whose intensity
+    //     image still resolves the facade pattern; fall back to the geometric
+    //     patch's own image. Only the patch frame and the image are taken from
+    //     the coarse voxel - the geometric residual keeps using the fine patch,
+    //     so the curvature bias of a coarse height image is not introduced.
+    const Voxel* int_voxel = voxel;
+    const VoxelMap* int_map = map;
+    double u_int = u;
+    double v_int = v;
+    for (const VoxelMap* coarse : intensity_maps_) {
+      const Voxel* candidate = coarse->voxelAt(p_W);
+      if (candidate == nullptr) candidate = coarse->nearestObservedVoxel(p_W);
+      if (candidate == nullptr || !candidate->planar) continue;
+      const Vector3d p_img_c = candidate->T_C_W * p_W;
+      const double inv_px_c = coarse->invPixelSize();
+      const double u_c = p_img_c.x() * inv_px_c;
+      const double v_c = p_img_c.y() * inv_px_c;
+      double probe = 0.0;
+      if (!sampleMaskedBilinear(candidate->intensity_smoothed, candidate->intensity_weights, u_c,
+                                v_c, probe)) {
+        continue;
+      }
+      int_voxel = candidate;
+      int_map = coarse;
+      u_int = u_c;
+      v_int = v_c;
+      break;
+    }
     double I_map_int = 0.0;
     double grad_int_x = 0.0;
     double grad_int_y = 0.0;
     const bool sampled_int =
-        jacobians ? sampleMaskedBilinearWithGradient(voxel->intensity_smoothed,
-                                                     voxel->intensity_weights, u, v, I_map_int,
-                                                     grad_int_x, grad_int_y)
-                  : sampleMaskedBilinear(voxel->intensity_smoothed, voxel->intensity_weights, u, v,
-                                         I_map_int);
+        jacobians ? sampleMaskedBilinearWithGradient(int_voxel->intensity_smoothed,
+                                                     int_voxel->intensity_weights, u_int, v_int,
+                                                     I_map_int, grad_int_x, grad_int_y)
+                  : sampleMaskedBilinear(int_voxel->intensity_smoothed, int_voxel->intensity_weights,
+                                         u_int, v_int, I_map_int);
     if (!sampled_int) continue;
 
+    const Matrix3d R_CI_int = int_voxel->T_C_W.linear() * R_T;
+    const double inv_px_int = int_map->invPixelSize();
     const double r_int = w_int * (I_scan - I_map_int);
     ++n_intensity;
     cost += lossValue(r_int, delta_i);
     if (jacobians) {
-      const Row6d J_int =
-          -(w_int * inv_px) * (grad_int_x * dpo_dxi.row(0) + grad_int_y * dpo_dxi.row(1));
+      // The (u, v) parametrisation of the *coarse* patch is the one that
+      // differentiates, so the geometric derivatives are recomputed in it.
+      Matrix36 dpo_int = Matrix36::Zero();
+      dpo_int.block<3, 3>(0, 0) = -R_CI_int * skew_source_[static_cast<size_t>(i)];
+      dpo_int.block<3, 3>(0, 3) = R_CI_int;
+      const Row6d J_int = -(w_int * inv_px_int) *
+                          (grad_int_x * dpo_int.row(0) + grad_int_y * dpo_int.row(1));
       const double w = lossWeight(r_int, delta_i);
       const Row6d wJ = w * J_int;
       H_local.noalias() += wJ.transpose() * J_int;

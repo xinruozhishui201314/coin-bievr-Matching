@@ -323,7 +323,21 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       for (int c = l; c < num_levels && c < l + cascade_levels; ++c) {
         cascade.push_back(&levels[static_cast<size_t>(c)]->map);
       }
-      Solver solver(cascade, level.source, use_intensity ? &level.intensity : nullptr,
+      // Photometric correspondences come from *coarser* patches when a
+      // photometric scale offset is configured: a texture pattern (a 2.4 m
+      // window grid, brick courses, foliage) is invisible inside a fine patch,
+      // so the fine intensity image is flat and its Jacobian vanishes. The
+      // coarse patch's height image is never used, only its intensity image and
+      // its (u, v) frame, so the curvature bias of a coarse geometric patch does
+      // not enter the estimate.
+      std::vector<const VoxelMap*> intensity_maps;
+      if (use_intensity && config.photometric_level_offset > 0) {
+        for (int c = l + config.photometric_level_offset; c < num_levels; ++c) {
+          intensity_maps.push_back(&levels[static_cast<size_t>(c)]->map);
+        }
+      }
+      Solver solver(cascade, intensity_maps, level.source,
+                    use_intensity ? &level.intensity : nullptr,
                     make_solver_config(level, l, config.max_iterations));
       solver.align(T);
       last = solver.result();

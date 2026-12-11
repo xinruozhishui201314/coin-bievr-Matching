@@ -146,6 +146,12 @@ class Solver {
   Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
          const std::vector<double>* source_intensities, const SolverConfig& config);
 
+  /// Same, plus a list of coarser maps used only for the photometric residual
+  /// (see `intensity_maps_`). `intensity_maps` may be empty.
+  Solver(const std::vector<const VoxelMap*>& maps,
+         const std::vector<const VoxelMap*>& intensity_maps, const Matrix3X& source,
+         const std::vector<double>* source_intensities, const SolverConfig& config);
+
   /// Runs the optimisation. `T` is the initial guess on input and the estimate on
   /// output. Returns result().valid.
   bool align(Isometry3d& T);
@@ -182,6 +188,15 @@ class Solver {
   void analyzeDegeneracy(const Matrix6d& H);
 
   const std::vector<const VoxelMap*> maps_;  ///< finest -> coarsest
+  /// Optional coarser maps used *only* for the photometric residual. The
+  /// geometric residual needs the finest patch (a coarse height image is a
+  /// biased surrogate of the surface), but the photometric residual needs a
+  /// patch whose intensity image still resolves texture: a window grid of 2.4 m
+  /// is invisible inside a 0.25 m patch (its intensity image is flat, so the
+  /// photometric Jacobian vanishes), while a 1.0 m patch has 10 cm pixels and
+  /// sees the grid. Decoupling the two scales is what makes facades informative
+  /// along their own plane.
+  const std::vector<const VoxelMap*> intensity_maps_;
   const Matrix3X* source_ = nullptr;
   const std::vector<double>* intensities_ = nullptr;
   Matrix3X source_buffer_;            ///< storage only used when subsampling

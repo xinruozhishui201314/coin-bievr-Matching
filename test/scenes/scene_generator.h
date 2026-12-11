@@ -114,6 +114,14 @@ Scene makeParkScene(unsigned seed = 1, double size = 40.0);
 /// Urban / building heavy: facades with windows, road, sidewalks, cars, poles.
 Scene makeBuildingScene(unsigned seed = 2, double size = 50.0);
 
+/// True multi-building block: a grid of blocks separated by crossing streets,
+/// so that the facades are *not* mutually parallel. This is the geometry the
+/// "more buildings should be more accurate" intuition is about: a street with
+/// two parallel rows of buildings (makeBuildingScene) is observationally a
+/// corridor along its axis, because every facade normal lies in the plane
+/// perpendicular to the street.
+Scene makeMultiBuildingScene(unsigned seed = 4, double spacing = 26.0);
+
 /// Degenerate: an open field with a flat ground plane and only a handful of
 /// poles; yaw and the in-plane translation are barely observable.
 Scene makeDegenerateFieldScene(unsigned seed = 3);

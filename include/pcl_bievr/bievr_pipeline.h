@@ -113,6 +113,18 @@ struct PipelineConfig {
   /// photometric residual more than it helps, so the default applies it only to
   /// the finest level(s). Set to num_levels - 1 to use it everywhere.
   int intensity_max_level = 1;
+  /// Photometric correspondences are taken from a patch this many pyramid levels
+  /// *coarser* than the geometric one (0 = the same patch, the previous
+  /// behaviour). A fine patch's intensity image is flat inside a facade pattern,
+  /// so its photometric Jacobian vanishes; a patch 2 levels coarser (1 m at the
+  /// default 0.25 m level) has 10 cm pixels and still resolves windows, brick
+  /// courses and foliage. Only the intensity image and the (u, v) frame come
+  /// from the coarse patch - the geometric residual always uses the fine patch.
+  /// Measured: non-zero offsets made every scene worse (park 5-scan 2.8 -> 5.0 mm,
+  /// building single scan 6.4 -> 18.8 mm at offset 2), because the coarse patch's
+  /// (u, v) frame no longer matches the source intensity sampling. Kept as an
+  /// option for experimentation, off by default.
+  int photometric_level_offset = 0;
 
   // ------------------------------------------------------------------ estimation
   LossType loss = LossType::kGemanMcClure;

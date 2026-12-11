@@ -496,6 +496,37 @@ Scene makeBuildingScene(unsigned seed, double size) {
   return scene;
 }
 
+Scene makeMultiBuildingScene(unsigned seed, double spacing) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  Scene scene;
+  scene.addGround(0.0, 0.3, 0.15, 3.0);
+
+  // 2 x 2 blocks on a grid: the streets therefore run in both x and y, so the
+  // facades give normals in both horizontal directions (unlike a single street,
+  // where every facade normal is perpendicular to the street axis).
+  for (int bx = -1; bx <= 1; bx += 2) {
+    for (int by = -1; by <= 1; by += 2) {
+      const double w = 9.0 + 5.0 * uni(rng);
+      const double d = 9.0 + 5.0 * uni(rng);
+      const double h = 10.0 + 12.0 * uni(rng);
+      const double cx = bx * (spacing * 0.5 + w * 0.5);
+      const double cy = by * (spacing * 0.5 + d * 0.5);
+      scene.addBox(Eigen::Vector3d(cx, cy, h * 0.5), Eigen::Vector3d(w * 0.5, d * 0.5, h * 0.5),
+                   0.0, 0.55 + 0.2 * uni(rng), 0.12, 2.4);
+    }
+  }
+  // Street furniture in the crossing, so the ground is not the only near feature.
+  for (int i = 0; i < 6; ++i) {
+    const double x = (uni(rng) - 0.5) * spacing * 0.6;
+    const double y = (uni(rng) - 0.5) * spacing * 0.6;
+    scene.addCylinder(Eigen::Vector3d(x, y, 0.0), 0.12, 4.0, 0.35, 0.1);
+    scene.addBox(Eigen::Vector3d(x + 1.5, y + 1.0, 0.75), Eigen::Vector3d(0.9, 2.2, 0.75), 0.0, 0.5,
+                 0.2);
+  }
+  return scene;
+}
+
 Scene makeDegenerateFieldScene(unsigned seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<double> uni(0.0, 1.0);
