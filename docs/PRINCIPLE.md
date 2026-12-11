@@ -41,7 +41,7 @@ range noise. That is what makes the accuracy in `REVIEW.md` possible.
 
 ### 2.1 Plane and image frame
 
-For every voxel of side `voxel_size` (0.5 m) accumulate
+For every voxel of side `voxel_size` (0.25 m by default) accumulate
 
 ```
 n = sum p,  S = sum p p^T
@@ -229,7 +229,7 @@ voxel and pixel, so a single-resolution solve has a small convergence basin (the
 point-to-plane residual of a flat ground plane is zero for any in-plane offset -
 a park is genuinely unobservable in plane at coarse resolution).
 
-The pipeline therefore builds a pyramid of voxel maps (default: 0.5 m, 1.0 m,
+The pipeline therefore builds a pyramid of voxel maps (default: 0.25 m, 0.5 m, 1.0 m,
 2.0 m, with the pixel size scaled to keep 10 px per voxel) and solves from the
 coarsest to the finest. The coarse levels turn "wrong voxel" into "same voxel,
 large residual", which the saturating loss can still push downhill. The number
@@ -238,9 +238,23 @@ of levels is capped automatically so that a level never has voxels larger than
 on the two finest levels (`intensity_max_level`): on a 2 m voxel the intensity
 image is averaged over metres and biases the estimate.
 
-`docs/REVIEW.md` shows the measured effect: for the park scene the basin grows
-from 0.5 m (2 levels) to 1.5-2 m (3-4 levels); for the building scan-to-submap
-case 3 levels handle up to 3 m.
+`docs/REVIEW.md` (sections 5.1 and 5.5) shows the measured effect. With the
+four-level 0.25 m pyramid a park single scan converges 5/5 from 2 m / 20 deg,
+and from a 1 m / 10 deg prior the mean error is 2.9 mm against 277 mm for the
+single-resolution 0.5 m baseline; a building 5-scan submap is 5/5 in all ten
+basin rows.
+
+### 6.1 Multi-scale correspondence cascade
+
+The correspondence search itself can be cascaded: a source point that finds no
+valid pixel in the map of level `l` may fall back to the maps of levels
+`l+1 .. l+c-1` (`correspondence_cascade = c`). This lifts the coverage a lot
+(park 5-scan 0.15 -> 0.43, building 0.32 -> 0.66) but is **off by default**,
+because a coarse patch is a smooth surrogate of the surface: its height image
+carries a larger curvature error, so using it in the final linearisation biases
+the estimate (building submap 1.3 mm -> 21 mm at c = 3). When enabled the
+pipeline clamps it to the basin levels (`l >= 1`), where the extra coverage
+widens the basin without touching the final accuracy.
 
 ## 7. Initial-guess search (loop closure)
 
@@ -258,9 +272,10 @@ A registration that converged is not necessarily correct, so the library reports
 
 | metric | meaning | typical good value |
 |---|---|---|
-| `correspondence_ratio` | fraction of source points with a map correspondence | park 0.36, building 0.52 (submap) |
+| `correspondence_ratio` | fraction of source points with a map correspondence | park 0.25, building 0.37 (5-scan submap at 0.25 m); park 0.08, building 0.14 (single scan) |
 | `effective_points` | absolute number of correspondences | > 1000 |
-| `final_cost` | mean robust loss at the solution | 0.0024 (building) - 0.0034 (park) |
+| `final_cost` | mean robust loss at the solution | 0.0032 (building) - 0.0038 (park) |
+| `cost_ratio` | finest-level final/initial cost | < 0.9 when the fine level refined; ~1 when it stagnated |
 | `inlier_ratio` | fraction of transformed source points within `inlier_threshold` of a target point | 0.5-0.9 |
 | `fitness_score` | mean nearest-neighbour distance | scene dependent (0.15-0.5) |
 | `num_weak` / `condition_number` | observability | 0 / < 1e3 for a well constrained scene |
@@ -269,7 +284,10 @@ A registration that converged is not necessarily correct, so the library reports
 `inlier_ratio`/`fitness_score` are nearest-neighbour metrics and are therefore
 *quantised by the target's sampling* (see §1); they are useful as relative
 scores and as a "did it fail catastrophically" check, not as an accuracy
-measure. `correspondence_ratio`, `final_cost` and `num_weak` are the
-discriminative signals: in the benchmark every failure showed
-`correspondence_ratio` 0.13-0.30 against 0.36-0.54 for successes, and every
+measure. `correspondence_ratio`, `final_cost`, `cost_ratio` and `num_weak` are
+the discriminative signals *relative to the configuration* - note that the ratio
+drops when the voxel gets finer (a 0.25 m park single scan reports 0.08 and is
+correct, see `REVIEW.md` section 6.1). In the benchmark every failure showed
+`correspondence_ratio` 0.13-0.30 against 0.36-0.54 for successes at the old
+0.5 m default, and every
 failure in a degenerate scene showed `num_weak >= 1`.

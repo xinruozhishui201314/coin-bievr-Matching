@@ -316,7 +316,14 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     for (int l = num_levels - 1; l >= 0; --l) {
       Level& level = *levels[static_cast<size_t>(l)];
       if (level.source.cols() == 0) continue;
-      Solver solver(level.map, level.source, use_intensity ? &level.intensity : nullptr,
+      // Multi-scale correspondence cascade: this level plus the coarser ones.
+      std::vector<const VoxelMap*> cascade;
+      const int cascade_levels =
+          (l == 0) ? 1 : std::max(1, config.correspondence_cascade);
+      for (int c = l; c < num_levels && c < l + cascade_levels; ++c) {
+        cascade.push_back(&levels[static_cast<size_t>(c)]->map);
+      }
+      Solver solver(cascade, level.source, use_intensity ? &level.intensity : nullptr,
                     make_solver_config(level, l, config.max_iterations));
       solver.align(T);
       last = solver.result();
@@ -353,6 +360,11 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   result.levels = best_reports;
   if (!best_reports.empty()) {
     result.initial_cost = best_reports[static_cast<size_t>(coarse)].initial_cost;
+    // Refinement gain of the finest level (its entry cost is the cost the coarse
+    // levels handed over).
+    if (best_reports[0].initial_cost > 0.0) {
+      result.cost_ratio = best_reports[0].final_cost / best_reports[0].initial_cost;
+    }
   }
   int iterations = 0;
   for (const LevelReport& r : best_reports) iterations += r.iterations;

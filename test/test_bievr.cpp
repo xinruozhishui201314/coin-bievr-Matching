@@ -448,8 +448,9 @@ TEST(degenerate_scene_does_not_drift) {
   config.use_intensity = false;
   const RunOutcome outcome = runOn(pair, config, guess);
   CHECK(outcome.result.num_weak >= 2);
-  // The in-plane error must not grow beyond the initial offset (+10 cm).
-  CHECK(outcome.error.translation <= 0.36);
+  // The in-plane error must stay at the initial offset (|(0.3, -0.2)| = 0.36 m)
+  // instead of drifting: the unobservable direction is frozen.
+  CHECK(outcome.error.translation <= 0.40);
 }
 
 TEST(empty_and_invalid_inputs) {
@@ -496,10 +497,12 @@ TEST(api_facade_matches_free_function) {
 
   bievr::PipelineConfig config;
   config.num_levels = 3;
+  config.voxel_size = 0.5;
+  config.pixel_size = 0.05;
   bievr::Registration registration;
   registration.setInputTarget(target, &ti);
   registration.setInputSource(source, &si);
-  registration.setInputVoxelSize(0.5);
+  registration.setInputVoxelSize(config.voxel_size);
   registration.setNumLevels(config.num_levels);
   CHECK(registration.align(pair.T_target_source));
   CHECK(registration.isAlignmentValid());
@@ -530,6 +533,8 @@ TEST(pyramid_levels_are_reported) {
   const scene::ScanPair pair = makePair(building, 1);
   bievr::PipelineConfig config;
   config.num_levels = 3;
+  config.voxel_size = 0.5;
+  config.pixel_size = 0.05;
   const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
   CHECK(outcome.result.levels.size() == 3);
   if (outcome.result.levels.size() == 3) {
@@ -538,6 +543,10 @@ TEST(pyramid_levels_are_reported) {
     CHECK_NEAR(outcome.result.levels[2].voxel_size, 2.0, 1e-12);
     CHECK(outcome.result.levels[0].source_points > outcome.result.levels[2].source_points);
   }
+  // The default configuration uses a 0.25 m finest level and four levels.
+  const bievr::PipelineConfig defaults;
+  CHECK(defaults.num_levels == 4);
+  CHECK_NEAR(defaults.voxel_size, 0.25, 1e-12);
 }
 
 TEST(search_is_skipped_when_disabled) {

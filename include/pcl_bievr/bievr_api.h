@@ -124,6 +124,9 @@ class Registration {
   double getFitnessScore() const { return result_.fitness_score; }
   double getInlierRatio() const { return result_.inlier_ratio; }
   double getCorrespondenceRatio() const { return result_.correspondence_ratio; }
+  /// final_cost / cost at the pose the finest level started from (< 1 = the
+  /// refinement helped).
+  double getCostRatio() const { return result_.cost_ratio; }
   int getEffectivePoints() const { return result_.effective_points; }
   int getIterations() const { return result_.iterations; }
   double getConditionNumber() const { return result_.condition_number; }

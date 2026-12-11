@@ -31,14 +31,14 @@ reg.align(prior);                   // Eigen::Isometry3d
 
 ## What it does that plain ICP does not
 
-* **Point-to-patch instead of point-to-point.** Every 0.5 m voxel stores a
+* **Point-to-patch instead of point-to-point.** Every 0.25 m voxel stores a
   plane-aligned height image (BIEVR's "oriented height image") plus a COIN
   intensity image. The residual is the point-to-surface distance interpolated
   from that image, so LiDAR sampling (ring spacing of metres at range, no
   point-to-point correspondence) stops dominating the error.
 * **Photometric residual** on the same correspondence: works where geometry is
   degenerate (flat ground, open park, corridor floor).
-* **Coarse-to-fine pyramid** (0.5 / 1.0 / 2.0 m voxels): the convergence basin
+* **Coarse-to-fine pyramid** (0.25 / 0.5 / 1.0 / 2.0 m voxels): the convergence basin
   grows from ~0.5 m to 1-3 m, so a loop-closure prior does not need to be
   centimetre accurate.
 * **Initial-guess search** over yaw and translation hypotheses scored on the
@@ -54,21 +54,29 @@ reg.align(prior);                   // Eigen::Isometry3d
 
 | scene | target | initial error | success | mean translation error |
 |---|---|---|---|---|
-| park (40 m, trees, benches, 71 % ground) | 5-scan submap | 0 (exact) | 5/5 | 2.6 mm |
-| park | 5-scan submap | 1.0 m / 10 deg | 5/5 | 4.9 mm |
-| park | single scan | 1.0 m / 10 deg | 5/5 | 4.7 mm |
-| building block (50 m, 4 floors) | 5-scan submap | 0 (exact) | 5/5 | 6.5 mm |
-| building block | 5-scan submap | 1.0 m / 10 deg | 5/5 | 9.1 mm |
-| building block | single scan | 1.0 m / 10 deg | 5/5 | 26.9 mm |
-| building block, prior 3 m / 15 deg, search on | 5-scan submap | 3 m / 15 deg | 2/2 | 6.7 mm |
+| park (40 m, trees, benches, 71 % ground) | 5-scan submap | 0 (exact) | 5/5 | 2.3 mm |
+| park | 5-scan submap | 1.0 m / 10 deg | 5/5 | 1.6 mm |
+| park | single scan | 1.0 m / 10 deg | 5/5 | 3.1 mm |
+| park | single scan (intensity on) | 2.0 m / 20 deg | 5/5 | 3.2 mm |
+| building block (50 m, 4 floors) | 5-scan submap | 0 (exact) | 5/5 | 2.3 mm |
+| building block | 5-scan submap | 1.0 m / 10 deg | 5/5 | 2.1 mm |
+| building block | single scan | 0.2 m / 2 deg | 5/5 | 8.2 mm |
+| building block | single scan | 1.0 m / 10 deg | 4/5 | 223 mm (1 failure) |
+| building block, prior 3 m / 15 deg, search on | 5-scan submap | 3 m / 15 deg | 2/2 | 6.0 mm |
 
 Full tables (including the deliberately degenerate corridor and open-field
 scenes, timings and diagnostics): [docs/REVIEW.md](docs/REVIEW.md).
-Runtime: 0.25-0.4 s per scan-to-scan alignment, 0.5-0.7 s for a 600 k point
-submap, single core.
+Runtime: 0.8-1.2 s per scan-to-scan alignment, 1.3-1.8 s for a 5-scan submap,
+2.1-3.9 s for the 243-hypothesis search, single core (a four-level pyramid at a
+0.25 m finest voxel costs ~2x the old three-level 0.5 m configuration and buys
+the 56x improvement of section 5.5 of the review).
 
 ## Documentation
 
+* `docs/计算逻辑详解.md` - **detailed Chinese walk-through of the whole
+  computation** (data flow, patch fitting, residuals and Jacobians, LM, pyramid
+  and correspondence cascade, degeneracy, validity, parameters, complexity,
+  limitations, reproduction commands).
 * [docs/PRINCIPLE.md](docs/PRINCIPLE.md) - the model, the residual derivation,
   the Jacobian, the LM/degeneracy scheme, the pyramid.
 * [docs/API.md](docs/API.md) - both interfaces, all configuration knobs,

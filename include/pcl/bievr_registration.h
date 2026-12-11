@@ -17,7 +17,7 @@
 //   pcl::PointCloud<pcl::PointXYZI> aligned;
 //   reg.align (aligned);                 // or reg.align (aligned, prior_matrix)
 //   Eigen::Matrix4f T = reg.getFinalTransformation ();
-//   if (reg.isAlignmentValid () && reg.getCorrespondenceRatio () > 0.3)
+//   if (reg.isAlignmentValid () && reg.getNumWeakDirections () == 0)
 //     addLoopClosure (T, reg.getFitnessScore (), reg.getNumWeakDirections ());
 // \endcode
 //
@@ -177,6 +177,8 @@ class BIEVRRegistration : public Registration<PointSource, PointTarget, Scalar> 
   /// decide whether a loop closure may be accepted.
   bool isAlignmentValid() const { return result_.valid; }
   double getCorrespondenceRatio() const { return result_.correspondence_ratio; }
+  /// final_cost / cost at the pose the finest level started from.
+  double getCostRatio() const { return result_.cost_ratio; }
   int getEffectivePoints() const { return result_.effective_points; }
   int getIterations() const { return result_.iterations; }
   double getInlierRatio() const { return result_.inlier_ratio; }

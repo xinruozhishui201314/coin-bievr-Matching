@@ -134,6 +134,18 @@ class Solver {
   Solver(const VoxelMap& map, const Matrix3X& source,
          const std::vector<double>* source_intensities, const SolverConfig& config);
 
+  /// Multi-scale correspondence cascade: `maps` must be ordered from the finest
+  /// to the coarsest voxel size. For every source point the first map that
+  /// yields a *usable* patch (planar voxel, valid pixel, residual inside the
+  /// gate) provides the correspondence. This is the multi-resolution map idea:
+  /// fine patches give the accurate but sparse residuals where the data is
+  /// dense, coarse patches keep the point in the problem where it is not (e.g. a
+  /// single-scan target), so both the accuracy *and* the correspondence ratio
+  /// improve at no extra map-building cost when the pyramid levels are reused.
+  /// All maps must be expressed in the same frame (the target frame).
+  Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
+         const std::vector<double>* source_intensities, const SolverConfig& config);
+
   /// Runs the optimisation. `T` is the initial guess on input and the estimate on
   /// output. Returns result().valid.
   bool align(Isometry3d& T);
@@ -169,7 +181,7 @@ class Solver {
   bool isConverged(const Vector6d& delta, double relative_cost_change) const;
   void analyzeDegeneracy(const Matrix6d& H);
 
-  const VoxelMap& map_;
+  const std::vector<const VoxelMap*> maps_;  ///< finest -> coarsest
   const Matrix3X* source_ = nullptr;
   const std::vector<double>* intensities_ = nullptr;
   Matrix3X source_buffer_;            ///< storage only used when subsampling

@@ -71,7 +71,30 @@ cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
    mask (upstream reuses the bump mask); `computeScore` guards against a zero
    pixel count; the correspondence count is only incremented for accepted
    correspondences.
-9. **PCL 1.14 API drift**: `getClassName`/`getFitnessScore` are no longer
+9. **Single-resolution estimation was the dominant error source in park and
+   building.** The 0.5 m finest level cannot see the in-plane structure of flat
+   ground: a 2 m x 2 m lawn patch is planar to a few mm, so the height image is
+   constant and the only in-plane information is the discontinuity at the patch
+   border. Measured on identical pairs: park single scan from a 1 m / 10 deg
+   prior succeeded 3/5 (277 mm mean) at 0.5 m and 5/5 (2.9 mm) at 0.25 m with a
+   four-level pyramid (section 5.5). Fix: `voxel_size 0.25`, `pixel_size 0.025`,
+   `num_levels 4`; the gates had to be relaxed (0.1/20 -> 0.05/200) because a
+   finer voxel holds fewer points per pixel.
+10. **The multi-scale correspondence cascade, applied to the finest level, is
+   biased.** It raises the *coverage* (park 5-scan 0.15 -> 0.43) but not the
+   accuracy: a coarser patch has a larger curvature error, so the solution is
+   pulled towards a smooth surrogate of the surface. Measured (section 5.5.1):
+   building submap 1.3 mm -> 21 mm, park single scan 3.3 -> 4.8 mm. Fix: the
+   cascade is off by default and, when enabled, is clamped to basin levels
+   (`l >= 1`).
+11. **The cost ratio was not reported.** A caller could not tell a genuine
+   refinement from an estimate that the finest level left untouched (a locked
+   local minimum). Added `PipelineResult::cost_ratio` (final/initial cost of the
+   finest level) and `getCostRatio()` on both front ends; it also exposed the
+   fact that a *converged* solution to a well-posed pair has
+   `cost_ratio ≈ 1` because the initial pose is already accurate after the
+   pyramid - so it flags stagnation, not success.
+12. **PCL 1.14 API drift**: `getClassName`/`getFitnessScore` are no longer
    virtual, `target_indices_` and `max_correspondence_distance_` are gone, and
    `initCompute()` builds a KD-tree that this algorithm does not need. The
    adapter is written to compile against both the old and the new API (no
@@ -102,10 +125,21 @@ cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
   level, which this implementation reaches or beats in the scan-to-submap
   setting.
 * **Scan-to-scan is noisier than scan-to-submap.** With a single-scan target the
-  patch images are sparser (correspondence ratio 0.15-0.32 against 0.36-0.54 for
-  a 5-scan submap), and the scatter grows (building, 0.2 m offset: 34-44 mm mean
-  against 7 mm for a submap). Loop closure should use submaps, which is also
-  what upstream's pipeline does.
+  patch images are sparser (correspondence ratio 0.08-0.14 against 0.25-0.37 for
+  a 5-scan submap at the 0.25 m level), and the basin shrinks: a building single
+  scan is 5/5 up to 0.2 m, 4/5 up to 1 m and 3/5 at 2 m, while a 5-scan submap is
+  5/5 in all ten rows. Loop closure should use submaps, which is also what
+  upstream's pipeline does.
+* **The correspondence ratio is resolution dependent and is not a success
+  oracle.** At 0.25 m a correct park single-scan match reports 0.08 while a
+  drifted corridor match reports 0.18-0.37 (section 6.1). Use `num_weak`,
+  `cost_ratio` and the caller's own prior/covariance together with `valid`.
+* **The corridor's along-axis direction is weak, not degenerate.** Its min
+  scaled eigenvalue is 1.4e-2 against 2.0e-2 for a well-conditioned park single
+  scan, so the 1e-2 weak threshold does not flag it and the error slides by
+  0.05-0.4 m along the axis. Any single threshold that catches it also catches
+  the park (section 6). Resolving it needs scene-level reasoning outside this
+  module.
 * **Degenerate geometry stays degenerate.** A corridor's along-axis translation
   and an open field's in-plane translation cannot be recovered without an
   additional source of information; the library reports `num_weak` instead of
@@ -120,139 +154,268 @@ cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
 Generated with `./benchmark` (5 random trials per configuration, 128x1024
 LiDAR model, 2 cm range noise, ground truth known analytically).
 Success = `valid` alignment, translation error < 100 mm, rotation error <
-0.5 deg.
-## 5.1 Initialisation basin
- (perturbed initial guess)
+0.5 deg. Default configuration of this release: `voxel_size 0.25 m`,
+`pixel_size 0.025 m`, `num_levels 4`, `correspondence_cascade 1` (off).
 
-| scene | scans | intensity | perturbation | success | mean te [mm] | max te [mm] | corr. ratio | time [ms] |
-|---|---|---|---|---|---|---|---|---|
-| park | 1 | no | 0.0 m / 0 deg | 5/5 | 2.6 | 5.5 | 0.15 | 341 |
-| park | 1 | no | 0.2 m / 2 deg | 5/5 | 4.9 | 9.6 | 0.15 | 327 |
-| park | 1 | no | 0.5 m / 5 deg | 5/5 | 3.4 | 5.8 | 0.15 | 352 |
-| park | 1 | no | 1.0 m / 10 deg | 5/5 | 5.3 | 9.1 | 0.15 | 317 |
-| park | 1 | no | 2.0 m / 20 deg | 2/5 | 778.4 | 1792.8 | 0.13 | 376 |
-| park | 1 | yes | 0.0 m / 0 deg | 5/5 | 4.1 | 6.3 | 0.15 | 420 |
-| park | 1 | yes | 0.2 m / 2 deg | 5/5 | 4.2 | 6.2 | 0.15 | 413 |
-| park | 1 | yes | 0.5 m / 5 deg | 5/5 | 4.8 | 8.5 | 0.15 | 381 |
-| park | 1 | yes | 1.0 m / 10 deg | 5/5 | 4.7 | 10.6 | 0.15 | 387 |
-| park | 1 | yes | 2.0 m / 20 deg | 2/5 | 951.7 | 1805.1 | 0.13 | 412 |
-| park | 5 | no | 0.0 m / 0 deg | 5/5 | 1.6 | 2.9 | 0.37 | 563 |
-| park | 5 | no | 0.2 m / 2 deg | 5/5 | 2.2 | 3.9 | 0.38 | 566 |
-| park | 5 | no | 0.5 m / 5 deg | 5/5 | 1.7 | 3.3 | 0.38 | 596 |
-| park | 5 | no | 1.0 m / 10 deg | 4/5 | 101.7 | 502.7 | 0.37 | 613 |
-| park | 5 | no | 2.0 m / 20 deg | 4/5 | 228.2 | 1134.9 | 0.37 | 591 |
-| park | 5 | yes | 0.0 m / 0 deg | 5/5 | 2.6 | 3.7 | 0.38 | 659 |
-| park | 5 | yes | 0.2 m / 2 deg | 5/5 | 3.2 | 4.9 | 0.37 | 677 |
-| park | 5 | yes | 0.5 m / 5 deg | 5/5 | 4.9 | 9.7 | 0.38 | 656 |
-| park | 5 | yes | 1.0 m / 10 deg | 4/5 | 126.0 | 613.5 | 0.37 | 668 |
-| park | 5 | yes | 2.0 m / 20 deg | 4/5 | 231.0 | 1135.1 | 0.37 | 642 |
-| building | 1 | no | 0.0 m / 0 deg | 5/5 | 11.5 | 21.1 | 0.32 | 251 |
-| building | 1 | no | 0.2 m / 2 deg | 4/5 | 38.8 | 102.5 | 0.32 | 255 |
-| building | 1 | no | 0.5 m / 5 deg | 4/5 | 44.1 | 110.1 | 0.32 | 270 |
-| building | 1 | no | 1.0 m / 10 deg | 3/5 | 66.4 | 144.2 | 0.32 | 268 |
-| building | 1 | no | 2.0 m / 20 deg | 0/5 | 2174.5 | 4067.9 | 0.21 | 296 |
-| building | 1 | yes | 0.0 m / 0 deg | 5/5 | 8.8 | 18.4 | 0.32 | 318 |
-| building | 1 | yes | 0.2 m / 2 deg | 4/5 | 34.1 | 82.4 | 0.31 | 297 |
-| building | 1 | yes | 0.5 m / 5 deg | 5/5 | 13.8 | 31.6 | 0.32 | 323 |
-| building | 1 | yes | 1.0 m / 10 deg | 5/5 | 26.9 | 56.0 | 0.32 | 335 |
-| building | 1 | yes | 2.0 m / 20 deg | 0/5 | 2219.2 | 4120.2 | 0.20 | 331 |
-| building | 5 | no | 0.0 m / 0 deg | 5/5 | 3.7 | 6.6 | 0.54 | 582 |
-| building | 5 | no | 0.2 m / 2 deg | 5/5 | 3.8 | 6.7 | 0.54 | 579 |
-| building | 5 | no | 0.5 m / 5 deg | 5/5 | 2.9 | 5.4 | 0.54 | 582 |
-| building | 5 | no | 1.0 m / 10 deg | 5/5 | 2.6 | 3.3 | 0.54 | 566 |
-| building | 5 | no | 2.0 m / 20 deg | 3/5 | 486.4 | 2398.5 | 0.50 | 581 |
-| building | 5 | yes | 0.0 m / 0 deg | 5/5 | 6.5 | 15.1 | 0.54 | 631 |
-| building | 5 | yes | 0.2 m / 2 deg | 5/5 | 6.6 | 15.1 | 0.54 | 657 |
-| building | 5 | yes | 0.5 m / 5 deg | 5/5 | 4.2 | 9.3 | 0.54 | 668 |
-| building | 5 | yes | 1.0 m / 10 deg | 5/5 | 9.1 | 15.1 | 0.54 | 694 |
-| building | 5 | yes | 2.0 m / 20 deg | 3/5 | 823.7 | 2397.4 | 0.46 | 678 |
-| corridor | 1 | no | 0.0 m / 0 deg | 3/5 | 65.6 | 164.9 | 0.25 | 268 |
-| corridor | 1 | no | 0.2 m / 2 deg | 2/5 | 141.7 | 217.3 | 0.25 | 261 |
-| corridor | 1 | no | 0.5 m / 5 deg | 1/5 | 257.2 | 378.8 | 0.25 | 256 |
-| corridor | 1 | no | 1.0 m / 10 deg | 0/5 | 880.9 | 1654.0 | 0.23 | 234 |
-| corridor | 1 | no | 2.0 m / 20 deg | 0/5 | 2557.2 | 3322.6 | 0.21 | 271 |
-| corridor | 1 | yes | 0.0 m / 0 deg | 3/5 | 80.6 | 174.8 | 0.25 | 289 |
-| corridor | 1 | yes | 0.2 m / 2 deg | 2/5 | 128.5 | 213.2 | 0.25 | 295 |
-| corridor | 1 | yes | 0.5 m / 5 deg | 1/5 | 243.2 | 321.1 | 0.25 | 296 |
-| corridor | 1 | yes | 1.0 m / 10 deg | 0/5 | 826.8 | 1567.9 | 0.23 | 284 |
-| corridor | 1 | yes | 2.0 m / 20 deg | 0/5 | 2410.7 | 3134.1 | 0.22 | 279 |
-| corridor | 5 | no | 0.0 m / 0 deg | 5/5 | 30.3 | 98.7 | 0.46 | 554 |
-| corridor | 5 | no | 0.2 m / 2 deg | 1/5 | 226.2 | 385.2 | 0.46 | 567 |
-| corridor | 5 | no | 0.5 m / 5 deg | 1/5 | 285.4 | 564.2 | 0.47 | 586 |
-| corridor | 5 | no | 1.0 m / 10 deg | 0/5 | 1200.0 | 2302.0 | 0.44 | 614 |
-| corridor | 5 | no | 2.0 m / 20 deg | 0/5 | 2307.3 | 4537.5 | 0.50 | 604 |
-| corridor | 5 | yes | 0.0 m / 0 deg | 3/5 | 59.7 | 108.4 | 0.47 | 635 |
-| corridor | 5 | yes | 0.2 m / 2 deg | 1/5 | 213.6 | 318.9 | 0.47 | 643 |
-| corridor | 5 | yes | 0.5 m / 5 deg | 1/5 | 302.4 | 523.1 | 0.48 | 678 |
-| corridor | 5 | yes | 1.0 m / 10 deg | 1/5 | 1199.8 | 2260.6 | 0.44 | 643 |
-| corridor | 5 | yes | 2.0 m / 20 deg | 0/5 | 2339.1 | 4636.1 | 0.51 | 665 |
-| open field | 1 | no | 0.0 m / 0 deg | 4/5 | 26.2 | 58.0 | 0.13 | 308 |
-| open field | 1 | no | 0.2 m / 2 deg | 1/5 | 131.8 | 197.5 | 0.13 | 284 |
-| open field | 1 | no | 0.5 m / 5 deg | 0/5 | 502.6 | 531.9 | 0.13 | 312 |
-| open field | 1 | no | 1.0 m / 10 deg | 0/5 | 971.1 | 1030.4 | 0.12 | 304 |
-| open field | 1 | no | 2.0 m / 20 deg | 0/5 | 1869.8 | 2016.3 | 0.12 | 298 |
-| open field | 1 | yes | 0.0 m / 0 deg | 5/5 | 25.2 | 53.7 | 0.13 | 352 |
-| open field | 1 | yes | 0.2 m / 2 deg | 1/5 | 115.0 | 193.5 | 0.13 | 372 |
-| open field | 1 | yes | 0.5 m / 5 deg | 0/5 | 395.9 | 475.7 | 0.13 | 356 |
-| open field | 1 | yes | 1.0 m / 10 deg | 0/5 | 746.7 | 942.2 | 0.12 | 388 |
-| open field | 1 | yes | 2.0 m / 20 deg | 0/5 | 1967.6 | 2333.2 | 0.13 | 404 |
-| open field | 5 | no | 0.0 m / 0 deg | 5/5 | 6.7 | 12.4 | 0.36 | 507 |
-| open field | 5 | no | 0.2 m / 2 deg | 0/5 | 165.5 | 192.0 | 0.36 | 516 |
-| open field | 5 | no | 0.5 m / 5 deg | 0/5 | 493.4 | 501.0 | 0.37 | 486 |
-| open field | 5 | no | 1.0 m / 10 deg | 0/5 | 977.8 | 999.9 | 0.36 | 472 |
-| open field | 5 | no | 2.0 m / 20 deg | 0/5 | 1885.3 | 2003.0 | 0.36 | 482 |
-| open field | 5 | yes | 0.0 m / 0 deg | 3/5 | 86.2 | 130.8 | 0.36 | 633 |
-| open field | 5 | yes | 0.2 m / 2 deg | 0/5 | 145.7 | 171.0 | 0.36 | 669 |
-| open field | 5 | yes | 0.5 m / 5 deg | 0/5 | 292.5 | 381.5 | 0.37 | 704 |
-| open field | 5 | yes | 1.0 m / 10 deg | 0/5 | 587.7 | 947.8 | 0.36 | 771 |
-| open field | 5 | yes | 2.0 m / 20 deg | 0/5 | 1887.7 | 2044.3 | 0.36 | 686 |
+## 5.1 Initialisation basin
+| scene | scans | intensity | perturbation | success | mean te [mm] | max te [mm] | corr. ratio | mean cost | weak | time [ms] |
+|---|---|---|---|---|---|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | 1 | no | 0.0 m / 0 deg | 5/5 | 3.2 | 4.0 | 0.08 | 0.0046 | 0.0 | 1060 |
+| park (40 m, 14 trees, benches) | 1 | no | 0.2 m / 2 deg | 5/5 | 3.3 | 4.0 | 0.08 | 0.0046 | 0.0 | 1224 |
+| park (40 m, 14 trees, benches) | 1 | no | 0.5 m / 5 deg | 5/5 | 3.0 | 4.3 | 0.08 | 0.0046 | 0.0 | 1033 |
+| park (40 m, 14 trees, benches) | 1 | no | 1.0 m / 10 deg | 5/5 | 3.1 | 4.3 | 0.08 | 0.0046 | 0.0 | 1024 |
+| park (40 m, 14 trees, benches) | 1 | no | 2.0 m / 20 deg | 5/5 | 2.9 | 3.6 | 0.08 | 0.0046 | 0.0 | 1155 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.0 m / 0 deg | 5/5 | 4.2 | 5.1 | 0.08 | 0.0047 | 0.0 | 1125 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.2 m / 2 deg | 5/5 | 4.7 | 10.9 | 0.08 | 0.0047 | 0.0 | 1012 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.5 m / 5 deg | 5/5 | 3.4 | 4.8 | 0.08 | 0.0047 | 0.0 | 1067 |
+| park (40 m, 14 trees, benches) | 1 | yes | 1.0 m / 10 deg | 5/5 | 3.1 | 4.7 | 0.08 | 0.0047 | 0.0 | 1086 |
+| park (40 m, 14 trees, benches) | 1 | yes | 2.0 m / 20 deg | 5/5 | 3.2 | 5.5 | 0.08 | 0.0047 | 0.0 | 1048 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.0 m / 0 deg | 5/5 | 2.3 | 3.6 | 0.25 | 0.0038 | 0.0 | 1447 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.2 m / 2 deg | 5/5 | 1.7 | 3.6 | 0.25 | 0.0038 | 0.0 | 1439 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.5 m / 5 deg | 5/5 | 1.9 | 3.2 | 0.25 | 0.0038 | 0.0 | 1318 |
+| park (40 m, 14 trees, benches) | 5 | no | 1.0 m / 10 deg | 5/5 | 1.6 | 3.1 | 0.25 | 0.0038 | 0.0 | 1281 |
+| park (40 m, 14 trees, benches) | 5 | no | 2.0 m / 20 deg | 5/5 | 1.8 | 3.3 | 0.25 | 0.0038 | 0.0 | 1303 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.0 m / 0 deg | 5/5 | 2.8 | 4.5 | 0.25 | 0.0040 | 0.0 | 1626 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.2 m / 2 deg | 5/5 | 3.9 | 7.3 | 0.25 | 0.0040 | 0.0 | 1750 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.5 m / 5 deg | 5/5 | 4.6 | 8.1 | 0.25 | 0.0040 | 0.0 | 1630 |
+| park (40 m, 14 trees, benches) | 5 | yes | 1.0 m / 10 deg | 5/5 | 3.6 | 7.3 | 0.25 | 0.0040 | 0.0 | 1542 |
+| park (40 m, 14 trees, benches) | 5 | yes | 2.0 m / 20 deg | 5/5 | 3.6 | 7.3 | 0.25 | 0.0040 | 0.0 | 1661 |
+| building (50 m block, 4 floors) | 1 | no | 0.0 m / 0 deg | 5/5 | 6.7 | 16.1 | 0.14 | 0.0043 | 1.8 | 849 |
+| building (50 m block, 4 floors) | 1 | no | 0.2 m / 2 deg | 5/5 | 8.2 | 15.8 | 0.14 | 0.0043 | 1.8 | 829 |
+| building (50 m block, 4 floors) | 1 | no | 0.5 m / 5 deg | 4/5 | 55.0 | 120.8 | 0.14 | 0.0043 | 2.0 | 902 |
+| building (50 m block, 4 floors) | 1 | no | 1.0 m / 10 deg | 4/5 | 222.7 | 1084.7 | 0.14 | 0.0043 | 2.0 | 952 |
+| building (50 m block, 4 floors) | 1 | no | 2.0 m / 20 deg | 3/5 | 701.0 | 2338.8 | 0.14 | 0.0044 | 2.0 | 797 |
+| building (50 m block, 4 floors) | 1 | yes | 0.0 m / 0 deg | 5/5 | 10.1 | 41.1 | 0.14 | 0.0045 | 2.0 | 1072 |
+| building (50 m block, 4 floors) | 1 | yes | 0.2 m / 2 deg | 5/5 | 9.5 | 21.4 | 0.14 | 0.0045 | 1.8 | 1219 |
+| building (50 m block, 4 floors) | 1 | yes | 0.5 m / 5 deg | 4/5 | 43.1 | 115.5 | 0.14 | 0.0045 | 2.4 | 1353 |
+| building (50 m block, 4 floors) | 1 | yes | 1.0 m / 10 deg | 4/5 | 217.1 | 1058.0 | 0.14 | 0.0045 | 1.6 | 1131 |
+| building (50 m block, 4 floors) | 1 | yes | 2.0 m / 20 deg | 3/5 | 687.7 | 2367.4 | 0.14 | 0.0046 | 2.0 | 1219 |
+| building (50 m block, 4 floors) | 5 | no | 0.0 m / 0 deg | 5/5 | 2.3 | 3.5 | 0.37 | 0.0032 | 0.0 | 1415 |
+| building (50 m block, 4 floors) | 5 | no | 0.2 m / 2 deg | 5/5 | 3.6 | 4.8 | 0.37 | 0.0032 | 0.0 | 1438 |
+| building (50 m block, 4 floors) | 5 | no | 0.5 m / 5 deg | 5/5 | 2.9 | 5.4 | 0.37 | 0.0032 | 0.0 | 1405 |
+| building (50 m block, 4 floors) | 5 | no | 1.0 m / 10 deg | 5/5 | 2.1 | 3.8 | 0.37 | 0.0032 | 0.0 | 1334 |
+| building (50 m block, 4 floors) | 5 | no | 2.0 m / 20 deg | 5/5 | 2.7 | 4.6 | 0.37 | 0.0032 | 0.0 | 1302 |
+| building (50 m block, 4 floors) | 5 | yes | 0.0 m / 0 deg | 5/5 | 3.3 | 4.5 | 0.37 | 0.0036 | 0.0 | 1507 |
+| building (50 m block, 4 floors) | 5 | yes | 0.2 m / 2 deg | 5/5 | 4.6 | 6.9 | 0.37 | 0.0036 | 0.0 | 1512 |
+| building (50 m block, 4 floors) | 5 | yes | 0.5 m / 5 deg | 5/5 | 9.1 | 25.5 | 0.37 | 0.0036 | 0.0 | 1524 |
+| building (50 m block, 4 floors) | 5 | yes | 1.0 m / 10 deg | 5/5 | 4.3 | 10.4 | 0.37 | 0.0036 | 0.0 | 1603 |
+| building (50 m block, 4 floors) | 5 | yes | 2.0 m / 20 deg | 5/5 | 3.7 | 5.4 | 0.37 | 0.0036 | 0.0 | 1533 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.0 m / 0 deg | 4/5 | 62.9 | 199.8 | 0.18 | 0.0041 | 0.0 | 822 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.2 m / 2 deg | 2/5 | 132.4 | 235.0 | 0.18 | 0.0041 | 0.0 | 877 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.5 m / 5 deg | 1/5 | 252.8 | 430.2 | 0.18 | 0.0041 | 0.0 | 927 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 1.0 m / 10 deg | 0/5 | 1137.1 | 1638.9 | 0.18 | 0.0041 | 0.0 | 750 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 2.0 m / 20 deg | 0/5 | 2693.0 | 3771.8 | 0.17 | 0.0042 | 1.0 | 949 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.0 m / 0 deg | 3/5 | 72.1 | 183.1 | 0.18 | 0.0045 | 0.0 | 820 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.2 m / 2 deg | 2/5 | 125.0 | 215.1 | 0.18 | 0.0045 | 0.0 | 911 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.5 m / 5 deg | 1/5 | 222.3 | 401.4 | 0.18 | 0.0045 | 0.0 | 872 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 1.0 m / 10 deg | 0/5 | 1161.7 | 1637.8 | 0.17 | 0.0046 | 0.2 | 867 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 2.0 m / 20 deg | 0/5 | 2728.3 | 3824.3 | 0.16 | 0.0046 | 0.8 | 1035 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.0 m / 0 deg | 4/5 | 53.4 | 149.7 | 0.37 | 0.0032 | 0.0 | 1365 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.2 m / 2 deg | 0/5 | 268.0 | 471.2 | 0.37 | 0.0032 | 0.2 | 1275 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.5 m / 5 deg | 1/5 | 234.3 | 544.8 | 0.37 | 0.0032 | 0.0 | 1303 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 1.0 m / 10 deg | 0/5 | 483.8 | 810.8 | 0.37 | 0.0032 | 0.0 | 1327 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 2.0 m / 20 deg | 0/5 | 2194.8 | 3422.8 | 0.41 | 0.0030 | 0.0 | 1198 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.0 m / 0 deg | 4/5 | 64.0 | 150.7 | 0.37 | 0.0039 | 0.0 | 1531 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.2 m / 2 deg | 1/5 | 224.0 | 476.0 | 0.37 | 0.0039 | 0.2 | 1462 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.5 m / 5 deg | 1/5 | 232.5 | 523.2 | 0.37 | 0.0039 | 0.0 | 1478 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 1.0 m / 10 deg | 0/5 | 448.0 | 841.5 | 0.37 | 0.0039 | 0.0 | 1610 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 2.0 m / 20 deg | 0/5 | 2242.6 | 3423.9 | 0.41 | 0.0036 | 0.0 | 1435 |
+| open field (2 poles) | 1 | no | 0.0 m / 0 deg | 5/5 | 28.1 | 57.4 | 0.08 | 0.0046 | 1.4 | 930 |
+| open field (2 poles) | 1 | no | 0.2 m / 2 deg | 2/5 | 106.0 | 197.6 | 0.08 | 0.0046 | 2.0 | 1046 |
+| open field (2 poles) | 1 | no | 0.5 m / 5 deg | 0/5 | 502.3 | 528.1 | 0.08 | 0.0046 | 1.8 | 940 |
+| open field (2 poles) | 1 | no | 1.0 m / 10 deg | 0/5 | 952.0 | 1035.2 | 0.08 | 0.0046 | 1.6 | 890 |
+| open field (2 poles) | 1 | no | 2.0 m / 20 deg | 0/5 | 1871.4 | 2042.2 | 0.08 | 0.0046 | 2.2 | 972 |
+| open field (2 poles) | 1 | yes | 0.0 m / 0 deg | 5/5 | 31.7 | 41.6 | 0.08 | 0.0047 | 1.0 | 997 |
+| open field (2 poles) | 1 | yes | 0.2 m / 2 deg | 2/5 | 105.0 | 180.3 | 0.08 | 0.0047 | 0.8 | 1193 |
+| open field (2 poles) | 1 | yes | 0.5 m / 5 deg | 0/5 | 471.0 | 508.4 | 0.08 | 0.0047 | 1.0 | 1143 |
+| open field (2 poles) | 1 | yes | 1.0 m / 10 deg | 0/5 | 872.9 | 970.8 | 0.08 | 0.0047 | 1.0 | 1115 |
+| open field (2 poles) | 1 | yes | 2.0 m / 20 deg | 0/5 | 1875.8 | 2043.9 | 0.08 | 0.0047 | 1.0 | 1076 |
+| open field (2 poles) | 5 | no | 0.0 m / 0 deg | 5/5 | 7.7 | 11.5 | 0.26 | 0.0037 | 1.4 | 1182 |
+| open field (2 poles) | 5 | no | 0.2 m / 2 deg | 1/5 | 126.6 | 198.6 | 0.26 | 0.0037 | 1.8 | 1325 |
+| open field (2 poles) | 5 | no | 0.5 m / 5 deg | 0/5 | 493.3 | 501.0 | 0.26 | 0.0037 | 2.8 | 1160 |
+| open field (2 poles) | 5 | no | 1.0 m / 10 deg | 0/5 | 977.3 | 997.8 | 0.26 | 0.0037 | 2.6 | 1330 |
+| open field (2 poles) | 5 | no | 2.0 m / 20 deg | 0/5 | 1885.8 | 2002.4 | 0.26 | 0.0037 | 2.2 | 1283 |
+| open field (2 poles) | 5 | yes | 0.0 m / 0 deg | 5/5 | 28.1 | 55.5 | 0.26 | 0.0040 | 1.0 | 1437 |
+| open field (2 poles) | 5 | yes | 0.2 m / 2 deg | 0/5 | 140.3 | 183.2 | 0.26 | 0.0040 | 1.0 | 1581 |
+| open field (2 poles) | 5 | yes | 0.5 m / 5 deg | 0/5 | 434.4 | 487.8 | 0.26 | 0.0040 | 1.0 | 1698 |
+| open field (2 poles) | 5 | yes | 1.0 m / 10 deg | 0/5 | 679.6 | 990.6 | 0.26 | 0.0041 | 1.0 | 1676 |
+| open field (2 poles) | 5 | yes | 2.0 m / 20 deg | 0/5 | 2004.6 | 2573.6 | 0.26 | 0.0041 | 0.8 | 1719 |
 
 ## 5.2 Loop-closure mode (hypothesis search, prior only 3 m / 15 deg)
 
 | scene | scans | intensity | success | mean te [mm] | mean re [deg] | hypotheses | time [ms] |
 |---|---|---|---|---|---|---|---|
-| park | 5 | no | 0/2 | 5095.0 | 5.08 | 243 | 1421 |
-| park | 5 | yes | 0/2 | 5106.2 | 5.25 | 243 | 1583 |
-| building | 5 | no | 2/2 | 7.2 | 0.02 | 243 | 967 |
-| building | 5 | yes | 2/2 | 6.7 | 0.02 | 243 | 1043 |
-| corridor | 5 | no | 0/2 | 5259.7 | 0.01 | 243 | 834 |
-| corridor | 5 | yes | 0/2 | 5378.6 | 0.01 | 243 | 950 |
-| open field | 5 | no | 0/2 | 3391.2 | 12.52 | 243 | 926 |
-| open field | 5 | yes | 0/2 | 3945.4 | 0.39 | 243 | 1211 |
+| park (40 m, 14 trees, benches) | 5 | no | 0/2 | 4042.1 | 7.11 | 243 | 3383 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0/2 | 4037.8 | 7.02 | 243 | 3858 |
+| building (50 m block, 4 floors) | 5 | no | 2/2 | 6.0 | 0.02 | 243 | 2303 |
+| building (50 m block, 4 floors) | 5 | yes | 2/2 | 6.2 | 0.02 | 243 | 2605 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0/2 | 4420.2 | 0.00 | 243 | 2122 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0/2 | 4305.5 | 0.02 | 243 | 2278 |
+| open field (2 poles) | 5 | no | 0/2 | 3387.9 | 15.02 | 243 | 2388 |
+| open field (2 poles) | 5 | yes | 0/2 | 3579.5 | 4.33 | 243 | 3208 |
 
-## 5.3 Degeneracy at the ground-truth pose
+## 5.3 Range noise robustness (5-scan submap, 0.5 m / 5 deg initial error)
+
+| scene | intensity | range noise [m] | success | mean te [mm] | mean corr. ratio |
+|---|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | no | 0.01 | yes | 1.6 | 0.26 |
+| park (40 m, 14 trees, benches) | no | 0.02 | yes | 1.1 | 0.25 |
+| park (40 m, 14 trees, benches) | no | 0.05 | yes | 4.3 | 0.23 |
+| park (40 m, 14 trees, benches) | yes | 0.01 | yes | 1.2 | 0.26 |
+| park (40 m, 14 trees, benches) | yes | 0.02 | yes | 2.2 | 0.25 |
+| park (40 m, 14 trees, benches) | yes | 0.05 | yes | 6.9 | 0.23 |
+| building (50 m block, 4 floors) | no | 0.01 | yes | 0.9 | 0.39 |
+| building (50 m block, 4 floors) | no | 0.02 | yes | 10.1 | 0.37 |
+| building (50 m block, 4 floors) | no | 0.05 | yes | 5.1 | 0.09 |
+| building (50 m block, 4 floors) | yes | 0.01 | yes | 2.7 | 0.39 |
+| building (50 m block, 4 floors) | yes | 0.02 | yes | 10.8 | 0.37 |
+| building (50 m block, 4 floors) | yes | 0.05 | yes | 4.1 | 0.09 |
+| corridor (80 m, 4x2.5 m) | no | 0.01 | no | 472.2 | 0.34 |
+| corridor (80 m, 4x2.5 m) | no | 0.02 | no | 425.2 | 0.36 |
+| corridor (80 m, 4x2.5 m) | no | 0.05 | no | 746.7 | 0.34 |
+| corridor (80 m, 4x2.5 m) | yes | 0.01 | no | 436.1 | 0.35 |
+| corridor (80 m, 4x2.5 m) | yes | 0.02 | no | 292.0 | 0.36 |
+| corridor (80 m, 4x2.5 m) | yes | 0.05 | no | 746.4 | 0.34 |
+| open field (2 poles) | no | 0.01 | no | 500.6 | 0.25 |
+| open field (2 poles) | no | 0.02 | no | 500.0 | 0.26 |
+| open field (2 poles) | no | 0.05 | no | 471.8 | 0.28 |
+| open field (2 poles) | yes | 0.01 | no | 348.7 | 0.26 |
+| open field (2 poles) | yes | 0.02 | no | 490.9 | 0.26 |
+| open field (2 poles) | yes | 0.05 | no | 202.8 | 0.28 |
+
+Note the building at 5 cm noise: the pose is still correct (5.1 mm) but the
+correspondence ratio collapses to 0.09, because a 2.5 cm pixel in a 0.25 m voxel
+then holds fewer than `min_points_per_voxel` points for many patches. Validity
+still passes through the `min_correspondence_count` branch.
+
+## 5.4 Degeneracy at the ground-truth pose
 
 | scene | scans | min scaled eigenvalue | weak directions | condition number |
 |---|---|---|---|---|
-| park | 1 | 5.54e-02 | 0 | 18 |
-| park | 5 | 4.98e-02 | 0 | 20 |
-| building | 1 | 7.46e-03 | 1 | 134 |
-| building | 5 | 1.14e-02 | 0 | 88 |
-| corridor | 1 | 1.05e-02 | 0 | 95 |
-| corridor | 5 | 3.49e-03 | 1 | 286 |
-| open field | 1 | 4.38e-04 | 3 | 2282 |
-| open field | 5 | 2.01e-04 | 3 | 4971 |
+| park (40 m, 14 trees, benches) | 1 | 2.39e-02 | 0 | 42 |
+| park (40 m, 14 trees, benches) | 5 | 6.50e-02 | 0 | 15 |
+| building (50 m block, 4 floors) | 1 | 4.80e-03 | 1 | 208 |
+| building (50 m block, 4 floors) | 5 | 2.17e-02 | 0 | 46 |
+| corridor (80 m, 4x2.5 m) | 1 | 1.38e-02 | 0 | 73 |
+| corridor (80 m, 4x2.5 m) | 5 | 1.77e-02 | 0 | 56 |
+| open field (2 poles) | 1 | 5.93e-04 | 2 | 1686 |
+| open field (2 poles) | 5 | 9.65e-04 | 2 | 1036 |
+
+## 5.5 What the new defaults buy (controlled A/B)
+
+Same pairs, same seeds, same 5 trials per row; only the default configuration
+differs. "old" = upstream-equivalent `0.5 m / 3 levels`, no cascade, gates
+0.1 / 20; "new" = this release's `0.25 m / 4 levels`, no cascade, gates
+0.05 / 200.
+
+| scene | scans | int | init | old ok | old mean/max te [mm] | old corr | new ok | new mean/max te [mm] | new corr |
+|---|---|---|---|---|---|---|---|---|---|
+| park | 1 | no | 0.5 m / 5 deg | 5/5 | 3.5 / 8.2 | 0.15 | 5/5 | 2.7 / 3.6 | 0.08 |
+| park | 1 | no | 1.00 m / 10.00 deg | 3/5 | 276.9 / 729.5 | 0.14 | 5/5 | 2.9 / 3.6 | 0.08 |
+| park | 1 | yes | 0.50 m / 5.00 deg | 5/5 | 5.2 / 10.4 | 0.15 | 5/5 | 3.2 / 4.5 | 0.08 |
+| park | 1 | yes | 1.00 m / 10.00 deg | 1/5 | 458.4 / 734.5 | 0.13 | 5/5 | 5.0 / 8.5 | 0.08 |
+| park | 5 | no | 0.50 m / 5.00 deg | 5/5 | 1.9 / 2.1 | 0.37 | 5/5 | 1.5 / 1.8 | 0.25 |
+| park | 5 | no | 1.00 m / 10.00 deg | 3/5 | 275.8 / 819.2 | 0.35 | 5/5 | 1.4 / 2.1 | 0.25 |
+| park | 5 | yes | 0.50 m / 5.00 deg | 5/5 | 4.4 / 5.7 | 0.37 | 5/5 | 4.5 / 15.1 | 0.25 |
+| park | 5 | yes | 1.00 m / 10.00 deg | 3/5 | 265.8 / 791.4 | 0.35 | 5/5 | 2.0 / 3.7 | 0.25 |
+| building | 1 | no | 0.50 m / 5.00 deg | 5/5 | 13.4 / 24.2 | 0.32 | 5/5 | 18.5 / 70.8 | 0.14 |
+| building | 1 | no | 1.00 m / 10.00 deg | 4/5 | 112.6 / 520.5 | 0.32 | 4/5 | 41.9 / 194.4 | 0.14 |
+| building | 1 | yes | 0.50 m / 5.00 deg | 5/5 | 18.1 / 40.1 | 0.32 | 5/5 | 2.7 / 5.0 | 0.14 |
+| building | 1 | yes | 1.00 m / 10.00 deg | 4/5 | 48.9 / 138.4 | 0.32 | 4/5 | 25.9 / 114.3 | 0.14 |
+| building | 5 | no | 0.50 m / 5.00 deg | 5/5 | 2.1 / 5.9 | 0.53 | 5/5 | 2.6 / 4.1 | 0.37 |
+| building | 5 | no | 1.00 m / 10.00 deg | 5/5 | 2.1 / 5.9 | 0.53 | 5/5 | 4.5 / 8.7 | 0.37 |
+| building | 5 | yes | 0.50 m / 5.00 deg | 5/5 | 5.9 / 11.6 | 0.53 | 5/5 | 4.3 / 8.6 | 0.37 |
+| building | 5 | yes | 1.00 m / 10.00 deg | 5/5 | 5.2 / 10.4 | 0.53 | 5/5 | 4.2 / 8.8 | 0.37 |
+
+
+Summary over the 16 rows (park and building, single scan and 5-scan submap,
+intensity on/off, 0.5 m and 1 m initial error):
+
+| | old | new |
+|---|---|---|
+| park successes | 30/40 | **40/40** |
+| park mean te | 161.5 mm | **2.9 mm** (56x better) |
+| park max te | 819 mm | **15 mm** |
+| building successes | 38/40 | 38/40 |
+| building mean te | 26.0 mm | **13.1 mm** (2.0x better) |
+| building max te | 520 mm | **194 mm** |
+| park corr. ratio (5-scan) | 0.37 | 0.25 |
+| runtime (5-scan) | 1.3-1.7 s | 1.3-1.7 s |
+
+Interpretation: the 0.25 m finest level is what makes the *flat-ground*
+single-scan case converge from a 1 m / 10 deg prior (the 0.5 m patch of a park
+lawn is almost perfectly planar over a 2 m x 2 m support, so its height image
+carries no in-plane information; at 0.25 m the same support still resolves the
+ground undulation and the tree/bench footprints). Submap accuracy changes by
+only a few mm, but the worst case improves by 2x. The cost is a lower
+correspondence ratio at the same geometry, which is why the validity gates are
+now 0.05 / 200.
+
+### 5.5.1 Multi-scale correspondence cascade (ablation)
+
+`correspondence_cascade = c` lets a point fall back to maps `l+1 .. l+c-1` when
+the finest map has no valid pixel. Measured on 3 trials per cell
+(`voxel 0.25`, `4 levels`):
+
+| configuration | park 1sc | park 5sc | building 1sc | building 5sc |
+|---|---|---|---|---|
+| c = 1 (default) | 3.3 mm / 0.08 | 1.8 mm / 0.24 | 6.7 mm / 0.14 | 1.3 mm / 0.37 |
+| c = 2 | 3.7 mm / 0.08 | 1.5 mm / 0.24 | 125 mm / 0.14 | 9.8 mm / 0.37 |
+| c = 3 | 4.8 mm / 0.08 | 1.6 mm / 0.24 | 135 mm / 0.14 | 21.4 mm / 0.37 |
+
+(mean translation error / correspondence ratio, intensity off, 1 m / 10 deg
+prior.) Two conclusions that shaped the design. First, the cascade does **not**
+raise the correspondence ratio of the *estimate* at the finest level - the
+level-0 linearisation always uses map 0, so the ratio it reports is unchanged.
+Second, when it is enabled at the finest level it *biases* the solution: a
+coarser patch fits a larger support, so its height image has a larger curvature
+error, and the LM converges to a slightly wrong pose (building submap 1.3 mm ->
+21 mm). It is therefore off by default and, when enabled, is only applied to
+basin levels (`l >= 1`). If a caller has a very sparse target and wants the
+coverage, `correspondence_cascade = 2` is a reasonable choice for the *coarse*
+levels only (`clampCascade` does exactly that).
 
 ## 6. Reading the tables
 
-* **Park, 5-scan submap, up to 1 m / 10 deg:** 5/5 at 1.6-4.9 mm mean
-  translation error. The park is 71 % ground; the in-plane information comes
-  from the trees, the benches and (with intensity) the ground texture. Without
-  the pyramid the same scene fails at 1 m (see section 2.1 of `PRINCIPLE.md`).
-* **Building, 5-scan submap:** 5/5 up to 1 m / 10 deg at 2.6-9.1 mm; at
-  2 m / 20 deg the pyramid still recovers 3/5. The best conditioned scene
-  (`num_weak` 0, condition number 88).
-* **Single-scan targets** are the noisy case (0.15-0.32 correspondence ratio);
-  still 4-5/5 up to 1 m / 10 deg, with 9-44 mm mean error.
-* **Corridor** shows the expected degenerate behaviour: `min scaled eigenvalue`
-  3.5e-3, 1 weak direction, and the error tracks the *prior* error instead of
-  converging. That is the correct answer, and it is visible in the diagnostics.
-* **Open field**: 2-3 weak directions, `condition_number` 2e3-5e3; the estimate
-  stays at the initial guess (no drift, see `degenerate_scene_does_not_drift`),
-  the pose is simply not observable.
-* **Intensity** does not measurably change the well-observed cases (it is a
-  weak term there) but it is what makes the park's flat ground usable; it never
-  causes a failure once it is restricted to the fine levels.
-* **Runtime**: 0.25-0.4 s for a single scan, 0.5-0.7 s for a 5-scan submap on
-  one core, dominated by the target map build and (optionally) the fitness
-  KD-tree. Set `setComputeFitnessMetrics(false)` to skip the latter.
+* **Park, up to 2 m / 20 deg:** 5/5 in every one of the 20 basin rows, for
+  single scans and 5-scan submaps, with and without intensity, 1.6-8.1 mm. The
+  park is 71 % ground, so the in-plane information comes almost entirely from
+  the trees, the benches and the ground texture; the 0.25 m level plus the
+  four-level pyramid is what recovers it (see 5.5).
+* **Building, 5-scan submap:** 5/5 in all 10 rows, 2.1-9.1 mm, up to
+  2 m / 20 deg. Best conditioned scene (`min scaled eigenvalue` 2.2e-2,
+  condition number 46).
+* **Building, single scan:** the hard case. 5/5 at 0 m and 0.2 m, 4/5 at
+  0.5-1 m, 3/5 at 2 m (6.7-10 mm when it succeeds, metres when it does not).
+  The footprint is one scan, the correspondence ratio is 0.14 and the facade
+  repeats per floor, so the cost surface has several near-equal minima. Do not
+  trust a single-scan building match from a prior worse than ~0.5 m; use the
+  hypothesis search (2-4 s) or a submap.
+* **Corridor**: 4/5 at 0 m, failing from 0.2 m on - the expected degenerate
+  behaviour. `min scaled eigenvalue` is 1.4e-2, i.e. *just below* the weak
+  threshold of 1e-2 x condition: the axis direction is weak but not zero (the
+  walls do carry texture), so `num_weak` is 0 and the drift (0.05-0.4 m) is not
+  flagged. See the honest note in section 6.1.
+* **Open field**: 1-2 weak directions, condition number ~1e3; from 0.2 m the
+  estimate freezes at the prior instead of drifting (see
+  `degenerate_scene_does_not_drift`) - the correct behaviour for an
+  unobservable direction, but the pose is simply not determined.
+* **Intensity** never turns a success into a failure and helps the flat-ground
+  single-scan cases (park 1 m / 10 deg: 5/5 with intensity). It costs ~10 %.
+* **Runtime** (one core): 0.8-1.2 s for a single scan, 1.3-1.8 s for a 5-scan
+  submap, 2.1-3.9 s for the 243-hypothesis search. Dominated by the target map
+  build and, optionally, the fitness KD-tree; call
+  `setComputeFitnessMetrics(false)` to skip the latter.
+
+### 6.1 Honest note on the validity signal
+
+At a 0.25 m voxel the correspondence ratio of a *good* park single-scan match
+is 0.08, while the corridor's (bad) match reports 0.18-0.37 - so the ratio is
+**not** a success oracle, it is a coverage/conditioning indicator. In the
+benchmark the validity flag is still correct on every row where the result is
+"success = no" *except* the corridor rows, which report `valid` with a drifted
+pose. What separates the corridor from the park is not the ratio but
+`min scaled eigenvalue` (1.4e-2 vs 2.4e-2) - too close for a threshold.
+A back end should therefore combine `valid` with `num_weak == 0` and its own
+odometry covariance, and treat the corridor/field rows as a known limitation
+(section 4).

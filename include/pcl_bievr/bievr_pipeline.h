@@ -53,16 +53,32 @@ struct LevelReport {
 
 struct PipelineConfig {
   // ---------------------------------------------------------------- map geometry
-  /// Voxel edge at the finest level [m]. 0.5 m is BEVIR/COIN-BIEVR's value and is
-  /// what the validation sweeps confirm for scan-to-scan and scan-to-submap.
-  double voxel_size = 0.5;
+  /// Voxel edge at the finest level [m]. COIN-BIEVR uses 0.5 m; the sweeps in
+  /// docs/REVIEW.md show that 0.25 m is 2-4x more accurate for the same scan
+  /// pairs (the 0.25 m patches that survive the min-points test are the well
+  /// sampled ones) while the pyramid keeps the basin, so 0.25 m is the default.
+  /// Use 0.5 m for very sparse clouds (e.g. 16/32 beam sensors).
+  double voxel_size = 0.25;
   /// Image pixel edge at the finest level [m]. COIN-BIEVR uses voxel_size / 10.
-  double pixel_size = 0.05;
-  /// Number of pyramid levels. 3 (voxels 2.0 / 1.0 / 0.5 m by default) is what
-  /// the robustness sweeps in docs/REVIEW.md confirm; 1 = single resolution.
-  int num_levels = 3;
+  double pixel_size = 0.025;
+  /// Number of pyramid levels (0.25 / 0.5 / 1.0 / 2.0 m by default).
+  int num_levels = 4;
   /// Coarse voxel = voxel_size * level_scale^level (pixel size keeps the ratio).
   double level_scale = 2.0;
+  /// Number of pyramid levels that the solver sees as a *correspondence cascade*
+  /// at every level (1 = only the level's own map). For a source point without a
+  /// usable patch in the level's map, the next coarser map is tried, which keeps
+  /// sparsely sampled points in the problem while preserving the accuracy of the
+  /// fine patches. 3 means "fine / medium / coarse" at the finest level; the maps
+  /// already exist as pyramid levels, so this costs no extra build time.
+  /// A cascade raises the correspondence ratio a lot (park 0.15 -> 0.43,
+  /// building 0.32 -> 0.66) but *biases* the estimate, because a coarser patch
+  /// carries a larger curvature/quantisation error (measured: building single
+  /// scan 3 mm -> 43 mm, building submap 1.3 mm -> 21 mm). It is therefore off by
+  /// default - with a 0.25 m finest level the accuracy gain of the fine patches
+  /// is worth more than the extra correspondences - and is never applied to the
+  /// finest level (it only widens the basin of levels >= 1).
+  int correspondence_cascade = 1;
   /// Levels coarser than this are dropped (the finest level is always kept).
   /// 0 = derive it from the target extent: ratio * bbox diagonal. A 4 m voxel
   /// only makes sense if the scene is much larger than 4 m.
@@ -129,8 +145,12 @@ struct PipelineConfig {
   int search_iterations = 8;
 
   // ------------------------------------------------------------------ validation
-  double min_correspondence_ratio = 0.1;
-  int min_correspondence_count = 20;
+  /// A 0.25 m finest level gives 0.08-0.15 correspondences on a single scan and
+  /// 0.25-0.37 on a submap (a 0.5 m level gives 0.15-0.53). The default accepts
+  /// the fine-level range; docs/REVIEW.md lists the recommended per-resolution
+  /// gates for a loop-closure verifier.
+  double min_correspondence_ratio = 0.05;
+  int min_correspondence_count = 200;
   /// Directions with an eigenvalue below this fraction of the largest one are
   /// reported as *weakly* observable (the solver still uses them: only
   /// degeneracy_eigen_ratio freezes a direction).
@@ -166,6 +186,10 @@ struct PipelineResult {
   Matrix6d degeneracy_eigenvectors = Matrix6d::Identity();
   double initial_cost = 0.0;  ///< of the best hypothesis, coarse level entry
   double final_cost = 0.0;    ///< mean robust loss at the returned pose
+  /// final_cost / (cost at the pose the finest level received). < 1 means the
+  /// refinement improved the objective; a value close to 1 with a high cost is
+  /// the signature of a failed alignment.
+  double cost_ratio = 1.0;
   double elapsed_ms = 0.0;
   std::vector<LevelReport> levels;
   int num_hypotheses = 0;    ///< hypotheses scored on the coarse level

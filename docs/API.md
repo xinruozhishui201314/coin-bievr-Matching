@@ -34,8 +34,11 @@ pcl::PointCloud<pcl::PointXYZI> aligned;
 reg.align(aligned);                       // or reg.align(aligned, prior.cast<float>())
 Eigen::Matrix4f T = reg.getFinalTransformation();
 
-if (reg.isAlignmentValid() && reg.getCorrespondenceRatio() > 0.3 &&
-    reg.getNumWeakDirections() == 0) {
+// valid      : density / convergence gates passed
+// numWeak==0 : no weakly observable direction in the normal equations
+// costRatio  : < 0.9 means the finest level actually refined the coarse result
+if (reg.isAlignmentValid() && reg.getNumWeakDirections() == 0 &&
+    reg.getCostRatio() < 0.9) {
   addLoopClosure(T, reg.getFitnessScore(1.0), reg.getCorrespondenceRatio());
 }
 ```
@@ -91,9 +94,10 @@ guess from place recognition.
 
 | field | default | meaning |
 |---|---|---|
-| `voxel_size` | 0.5 | finest voxel edge [m] |
-| `pixel_size` | 0.05 | finest image pixel [m] (COIN-BIEVR: voxel/10) |
-| `num_levels` | 3 | pyramid levels (0.5 / 1.0 / 2.0 m) |
+| `voxel_size` | 0.25 | finest voxel edge [m] |
+| `pixel_size` | 0.025 | finest image pixel [m] (COIN-BIEVR: voxel/10) |
+| `num_levels` | 4 | pyramid levels (0.25 / 0.5 / 1.0 / 2.0 m) |
+| `correspondence_cascade` | 1 | maps per point in the correspondence search (1 = finest only, 0 = same as 1). >1 lifts the coverage but biases the estimate; clamped to basin levels |
 | `level_scale` | 2.0 | coarse voxel = voxel * scale^level |
 | `coarsest_voxel_limit` | 0 (auto) | levels coarser than this are dropped |
 | `min_points_per_voxel` | 4 | BIEVR's `kNMinValid` |
@@ -110,11 +114,12 @@ guess from place recognition.
 | `loss` | Geman-McClure | or `LossType::kHuber` (upstream) |
 | `loss_delta` | 0.1 | robust threshold at the finest level [m]; scales with the voxel size |
 | `max_iterations` | 30 | per level and hypothesis |
-| `max_correspondence_distance` | 0 | hard point-to-plane gate [m], 0 = off |
+| `max_correspondence_distance` | 0.5 | hard height-residual gate [m] in the correspondence search, 0 = off |
 | `use_degeneracy_projection` | true | freeze unobservable directions |
 | `degeneracy_eigen_ratio` | 1e-4 | scaled eigenvalue ratio below which a direction is frozen |
 | `weak_degeneracy_ratio` | 1e-2 | ratio used for the "weak" report |
-| `min_correspondence_ratio` | 0.1 | validity threshold |
+| `min_correspondence_ratio` | 0.05 | validity threshold on the correspondence ratio |
+| `min_correspondence_count` | 200 | validity threshold on the absolute number of correspondences (OR-ed with the ratio) |
 | `compute_fitness_metrics` | true | build the metric KD-tree |
 | `inlier_threshold` | 0.2 | inlier distance for `inlier_ratio` [m] |
 

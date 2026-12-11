@@ -38,6 +38,8 @@ struct Stats {
   double mean_rotation = 0.0;
   double mean_time_ms = 0.0;
   double mean_correspondence = 0.0;
+  double mean_cost = 0.0;
+  double mean_weak = 0.0;
 };
 
 Stats runCase(const scene::Scene& scene, int target_scans, bool use_intensity, double offset,
@@ -60,6 +62,8 @@ Stats runCase(const scene::Scene& scene, int target_scans, bool use_intensity, d
   double sum_rotation = 0.0;
   double sum_time = 0.0;
   double sum_correlation = 0.0;
+  double sum_cost = 0.0;
+  double sum_weak = 0.0;
   for (int trial = 0; trial < trials; ++trial) {
     std::mt19937 rng(seed_base + 7919u * static_cast<unsigned>(trial));
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
@@ -101,6 +105,8 @@ Stats runCase(const scene::Scene& scene, int target_scans, bool use_intensity, d
     sum_rotation += rotation;
     sum_time += result.elapsed_ms;
     sum_correlation += result.correspondence_ratio;
+    sum_cost += result.final_cost;
+    sum_weak += result.num_weak;
     stats.max_translation = std::max(stats.max_translation, translation);
   }
   const double n = static_cast<double>(std::max(1, trials));
@@ -108,15 +114,17 @@ Stats runCase(const scene::Scene& scene, int target_scans, bool use_intensity, d
   stats.mean_rotation = sum_rotation / n;
   stats.mean_time_ms = sum_time / n;
   stats.mean_correspondence = sum_correlation / n;
+  stats.mean_cost = sum_cost / n;
+  stats.mean_weak = sum_weak / n;
   return stats;
 }
 
 void printRow(const std::string& scene, int target_scans, bool use_intensity, double offset,
               double yaw, const Stats& s) {
-  std::printf("| %s | %d | %s | %.1f m / %.0f deg | %d/%d | %.1f | %.1f | %.2f | %.0f |\n",
+  std::printf("| %s | %d | %s | %.1f m / %.0f deg | %d/%d | %.1f | %.1f | %.2f | %.4f | %.1f | %.0f |\n",
               scene.c_str(), target_scans, use_intensity ? "yes" : "no", offset, yaw,
               s.successes, s.trials, s.mean_translation * 1000.0, s.max_translation * 1000.0,
-              s.mean_correspondence, s.mean_time_ms);
+              s.mean_correspondence, s.mean_cost, s.mean_weak, s.mean_time_ms);
 }
 
 }  // namespace
@@ -139,8 +147,8 @@ int main(int argc, char** argv) {
 
   std::printf("## Initialisation basin (perturbed initial guess)\n\n");
   std::printf("| scene | scans | intensity | perturbation | success | mean te [mm] | max te [mm] "
-              "| corr. ratio | time [ms] |\n");
-  std::printf("|---|---|---|---|---|---|---|---|---|\n");
+              "| corr. ratio | mean cost | weak | time [ms] |\n");
+  std::printf("|---|---|---|---|---|---|---|---|---|---|---|\n");
   const double offsets[] = {0.0, 0.2, 0.5, 1.0, 2.0};
   const double yaws[] = {0.0, 2.0, 5.0, 10.0, 20.0};
   for (const SceneEntry& entry : scenes) {
@@ -217,6 +225,54 @@ int main(int argc, char** argv) {
       std::printf("| %s | 5 | %s | %d/%d | %.1f | %.2f | %.0f | %.0f |\n", entry.name.c_str(),
                   use_intensity ? "yes" : "no", successes, search_trials,
                   sum_translation / n * 1000.0, sum_rotation / n, hypotheses / n, sum_time / n);
+    }
+  }
+
+  // --------------------------------------------------------------- noise sweep
+  std::printf("\n## Range noise robustness (5-scan submap, initial error 0.5 m / 5 deg)\n\n");
+  std::printf("| scene | intensity | range noise [m] | success | mean te [mm] | mean corr. "
+              "ratio |\n");
+  std::printf("|---|---|---|---|---|---|\n");
+  for (const SceneEntry& entry : scenes) {
+    for (bool use_intensity : {false, true}) {
+      for (double noise : {0.01, 0.02, 0.05}) {
+        scene::ScanParams params;
+        params.rings = 128;
+        params.azimuths = 1024;
+        params.range_noise_std = noise;
+        Eigen::Isometry3d world_target = Eigen::Isometry3d::Identity();
+        world_target.translation() = Eigen::Vector3d(0.0, 0.0, 1.6);
+        Eigen::Isometry3d world_source = Eigen::Isometry3d::Identity();
+        world_source.translation() = Eigen::Vector3d(5.0, 1.0, 1.6);
+        world_source.linear() =
+            Eigen::AngleAxisd(12.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        scene::PairOptions options;
+        options.target_scans = 5;
+        options.seed = 123;
+        options.target_range_noise = noise;
+        options.source_range_noise = noise;
+        const scene::ScanPair pair =
+            scene::makeScanPair(entry.scene, params, world_target, world_source, options);
+        const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+        const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+        const std::vector<double> target_intensity = scene::toIntensities(pair.target);
+        const std::vector<double> source_intensity = scene::toIntensities(pair.source);
+        Eigen::Isometry3d guess = pair.T_target_source;
+        guess.translation() += Eigen::Vector3d(0.4, 0.3, 0.05);
+        guess.linear() *= Eigen::AngleAxisd(5.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ())
+                              .toRotationMatrix();
+        bievr::PipelineConfig config;
+        config.use_intensity = use_intensity;
+        const bievr::PipelineResult result = bievr::align(
+            target, &target_intensity, source, &source_intensity, guess, config);
+        double translation = 0.0;
+        double rotation = 0.0;
+        scene::poseError(result.T, pair.T_target_source, translation, rotation);
+        const bool success = result.valid && translation < 0.1 && rotation < 0.5;
+        std::printf("| %s | %s | %.2f | %s | %.1f | %.2f |\n", entry.name.c_str(),
+                    use_intensity ? "yes" : "no", noise, success ? "yes" : "no",
+                    translation * 1000.0, result.correspondence_ratio);
+      }
     }
   }
 

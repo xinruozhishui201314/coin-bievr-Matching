@@ -48,7 +48,11 @@ double Solver::lossSaturation(double delta) const {
 
 Solver::Solver(const VoxelMap& map, const Matrix3X& source,
                const std::vector<double>* source_intensities, const SolverConfig& config)
-    : map_(map), config_(config) {
+    : Solver(std::vector<const VoxelMap*>{&map}, source, source_intensities, config) {}
+
+Solver::Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
+               const std::vector<double>* source_intensities, const SolverConfig& config)
+    : maps_(maps), config_(config) {
   // Optional safety thinning of the source cloud, keeping the intensity channel
   // index aligned with the points.
   const Eigen::Index n = source.cols();
@@ -108,7 +112,6 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   const bool jacobians = (H != nullptr && b != nullptr);
   const Matrix3d& R_T = T.linear();
   const Vector3d& t_T = T.translation();
-  const double inv_px = map_.invPixelSize();
   const double delta_g = config_.huber_delta;
   const double delta_i = config_.huber_delta_intensity;
   const double w_int = config_.intensity_weight;
@@ -126,43 +129,58 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   for (Eigen::Index i = 0; i < n; ++i) {
     const Vector3d p_W = R_T * source_->col(i) + t_T;
 
-    // 1) voxel lookup: the containing voxel, else the nearest of the 7 neighbours
-    const Voxel* voxel = map_.voxelAt(p_W);
-    if (voxel == nullptr) {
-      voxel = map_.nearestObservedVoxel(p_W);
-      if (voxel == nullptr || !voxel->planar) {
-        ++unmatched;
-        continue;
-      }
-    } else if (!voxel->planar) {
-      ++unmatched;
-      continue;
-    }
-
-    // 2) project into the voxel image and sample the bump image
-    const Vector3d p_img = voxel->T_C_W * p_W;
-    const double u = p_img.x() * inv_px;
-    const double v = p_img.y() * inv_px;
-
+    // 1) correspondence: walk the multi-scale cascade from the finest map. The
+    //    first map that yields a *usable* patch wins: a planar voxel (containing
+    //    voxel, else the closest of the 7 face neighbours), a valid pixel in the
+    //    (smoothed) height image, and - when a gate is configured - a residual
+    //    inside that gate. Fine patches are the accurate ones, coarse patches
+    //    keep sparsely sampled points in the problem.
+    const Voxel* voxel = nullptr;
+    const VoxelMap* map = nullptr;
     double I_map = 0.0;
     double grad_x = 0.0;  // d I / d pixel
     double grad_y = 0.0;
-    const bool sampled =
-        jacobians ? sampleMaskedBilinearWithGradient(voxel->bump_smoothed, voxel->weights, u, v,
-                                                     I_map, grad_x, grad_y)
-                  : sampleMaskedBilinear(voxel->bump_smoothed, voxel->weights, u, v, I_map);
-    if (!sampled) {
+    double u = 0.0;
+    double v = 0.0;
+    for (const VoxelMap* candidate_map : maps_) {
+      const Voxel* candidate = candidate_map->voxelAt(p_W);
+      if (candidate == nullptr) candidate = candidate_map->nearestObservedVoxel(p_W);
+      if (candidate == nullptr || !candidate->planar) continue;
+      const Vector3d p_img_c = candidate->T_C_W * p_W;
+      const double inv_px_c = candidate_map->invPixelSize();
+      const double u_c = p_img_c.x() * inv_px_c;
+      const double v_c = p_img_c.y() * inv_px_c;
+      double value = 0.0;
+      double gx = 0.0;
+      double gy = 0.0;
+      const bool sampled =
+          jacobians ? sampleMaskedBilinearWithGradient(candidate->bump_smoothed,
+                                                       candidate->weights, u_c, v_c, value, gx, gy)
+                    : sampleMaskedBilinear(candidate->bump_smoothed, candidate->weights, u_c, v_c,
+                                           value);
+      if (!sampled) continue;
+      if (config_.max_correspondence_distance > 0.0 &&
+          std::abs(p_img_c.z() - value) > config_.max_correspondence_distance) {
+        continue;  // try the next (coarser) scale instead of dropping the point
+      }
+      voxel = candidate;
+      map = candidate_map;
+      I_map = value;
+      grad_x = gx;
+      grad_y = gy;
+      u = u_c;
+      v = v_c;
+      break;
+    }
+    if (voxel == nullptr || map == nullptr) {
       ++unmatched;
       continue;
     }
+    const double inv_px = map->invPixelSize();
+    const Vector3d p_img = voxel->T_C_W * p_W;
 
-    // 3) point-to-plane residual of the height image
+    // 2) point-to-plane residual of the height image
     const double r = p_img.z() - I_map;
-    if (config_.max_correspondence_distance > 0.0 &&
-        std::abs(r) > config_.max_correspondence_distance) {
-      ++unmatched;
-      continue;
-    }
 
     Matrix36 dpo_dxi = Matrix36::Zero();
     Row6d J = Row6d::Zero();
