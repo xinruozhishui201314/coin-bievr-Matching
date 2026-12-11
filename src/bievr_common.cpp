@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "pcl_bievr/bievr_common.h"
+
+#include <array>
+#include <queue>
+#include <unordered_set>
+
+namespace bievr {
+
+// ---------------------------------------------------------------------------
+// NearestNeighborGrid
+// ---------------------------------------------------------------------------
+
+void NearestNeighborIndex::clear() {
+  nodes_.clear();
+  indices_.clear();
+  points_ = nullptr;
+}
+
+void NearestNeighborIndex::build(const Matrix3X& points, int leaf_size) {
+  points_ = &points;
+  leaf_size_ = std::max(1, leaf_size);
+  nodes_.clear();
+  indices_.clear();
+  const Eigen::Index n = points.cols();
+  if (n == 0) return;
+  indices_.resize(static_cast<size_t>(n));
+  for (Eigen::Index i = 0; i < n; ++i) indices_[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+  nodes_.reserve(static_cast<size_t>(2 * n / leaf_size_ + 8));
+  buildRecursive(0, static_cast<int>(n));  // creates node 0 == root
+  nodes_.shrink_to_fit();
+}
+
+// Recursive median split; returns the node id. Node 0 is the root.
+int NearestNeighborIndex::buildRecursive(int begin, int end) {
+  const int node_id = static_cast<int>(nodes_.size());
+  nodes_.emplace_back();
+
+  int axis = 0;
+  int mid = (begin + end) / 2;
+  bool leaf = false;
+  {
+    // Careful: nodes_ may reallocate during the recursion below, so no reference
+    // to a node is kept across a recursive call.
+    Node& node = nodes_[static_cast<size_t>(node_id)];
+    node.begin = begin;
+    node.end = end;
+    node.min = points_->col(indices_[static_cast<size_t>(begin)]);
+    node.max = node.min;
+    for (int i = begin; i < end; ++i) {
+      const Vector3d& p = points_->col(indices_[static_cast<size_t>(i)]);
+      node.min = node.min.cwiseMin(p);
+      node.max = node.max.cwiseMax(p);
+    }
+    if (end - begin <= leaf_size_) {
+      leaf = true;
+    } else {
+      const Vector3d extent = node.max - node.min;
+      if (extent(1) > extent(axis)) axis = 1;
+      if (extent(2) > extent(axis)) axis = 2;
+      std::nth_element(indices_.begin() + begin, indices_.begin() + mid, indices_.begin() + end,
+                       [this, axis](uint32_t a, uint32_t b) {
+                         return (*points_)(axis, a) < (*points_)(axis, b);
+                       });
+      node.axis = axis;
+      node.split = (*points_)(axis, indices_[static_cast<size_t>(mid)]);
+    }
+  }
+  if (leaf) return node_id;
+
+  const int left = buildRecursive(begin, mid);
+  const int right = buildRecursive(mid, end);
+  nodes_[static_cast<size_t>(node_id)].left = left;
+  nodes_[static_cast<size_t>(node_id)].right = right;
+  return node_id;
+}
+
+void NearestNeighborIndex::search(int node_id, const Vector3d& query, double& best_sq,
+                                  int64_t& best_idx) const {
+  // Iterative traversal with an explicit stack: first visit the nearer child,
+  // then the other one only if its bounding box can still contain a closer point.
+  int stack[128];
+  int stack_size = 0;
+  stack[stack_size++] = node_id;
+
+  while (stack_size > 0) {
+    const int id = stack[--stack_size];
+    const Node& node = nodes_[static_cast<size_t>(id)];
+
+    // Distance to the node's bounding box.
+    const Vector3d clamped = query.cwiseMax(node.min).cwiseMin(node.max);
+    if ((query - clamped).squaredNorm() >= best_sq) continue;
+
+    if (node.left < 0) {
+      for (int i = node.begin; i < node.end; ++i) {
+        const uint32_t pi = indices_[static_cast<size_t>(i)];
+        const double sq = (points_->col(pi) - query).squaredNorm();
+        if (sq < best_sq) {
+          best_sq = sq;
+          best_idx = static_cast<int64_t>(pi);
+        }
+      }
+      continue;
+    }
+
+    const Node& left = nodes_[static_cast<size_t>(node.left)];
+    const Node& right = nodes_[static_cast<size_t>(node.right)];
+    const Vector3d left_clamped = query.cwiseMax(left.min).cwiseMin(left.max);
+    const Vector3d right_clamped = query.cwiseMax(right.min).cwiseMin(right.max);
+    const double left_d = (query - left_clamped).squaredNorm();
+    const double right_d = (query - right_clamped).squaredNorm();
+    // Push the farther child first so that the nearer one is processed first.
+    if (left_d < right_d) {
+      if (right_d < best_sq && stack_size < 127) stack[stack_size++] = node.right;
+      if (left_d < best_sq && stack_size < 127) stack[stack_size++] = node.left;
+    } else {
+      if (left_d < best_sq && stack_size < 127) stack[stack_size++] = node.left;
+      if (right_d < best_sq && stack_size < 127) stack[stack_size++] = node.right;
+    }
+  }
+}
+
+bool NearestNeighborIndex::nearest(const Vector3d& query, double& sq_distance,
+                                   double max_distance) const {
+  Eigen::Index index = -1;
+  return nearest(query, sq_distance, index, max_distance);
+}
+
+bool NearestNeighborIndex::nearest(const Vector3d& query, double& sq_distance, Eigen::Index& index,
+                                   double max_distance) const {
+  index = -1;
+  if (empty()) return false;
+  double best_sq = max_distance * max_distance;  // may be +inf
+  int64_t best_idx = -1;
+  search(0, query, best_sq, best_idx);
+  if (best_idx < 0) return false;
+  sq_distance = best_sq;
+  index = static_cast<Eigen::Index>(best_idx);
+  return true;
+}
+
+size_t NearestNeighborIndex::countWithin(const Matrix3X& queries, double max_distance) const {
+  size_t count = 0;
+  for (Eigen::Index i = 0; i < queries.cols(); ++i) {
+    double sq = 0.0;
+    if (nearest(queries.col(i), sq, max_distance)) ++count;
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel / intensity helpers
+// ---------------------------------------------------------------------------
+
+Eigen::MatrixXf buildGaussianKernel(int radius, double sigma) {
+  const int size = 2 * radius + 1;
+  Eigen::MatrixXf kernel(size, size);
+  double sum = 0.0;
+  for (int y = -radius; y <= radius; ++y) {
+    for (int x = -radius; x <= radius; ++x) {
+      const double v = std::exp(-(x * x + y * y) / (2.0 * sigma * sigma));
+      kernel(y + radius, x + radius) = static_cast<float>(v);
+      sum += v;
+    }
+  }
+  if (sum > 0.0) kernel /= static_cast<float>(sum);
+  return kernel;
+}
+
+void normalizeIntensityRobust(std::vector<double>& values, double lo_percentile,
+                              double hi_percentile, double out_min, double out_max) {
+  std::vector<double> valid;
+  valid.reserve(values.size());
+  for (const double v : values) {
+    if (std::isfinite(v) && v >= 0.0) valid.push_back(v);
+  }
+  if (valid.size() < 2) {
+    for (double& v : values) {
+      if (std::isfinite(v) && v >= 0.0) v = out_min;
+      else v = -1.0;
+    }
+    return;
+  }
+  const auto lo_it = valid.begin() + static_cast<Eigen::Index>(
+                                          (lo_percentile / 100.0) * (valid.size() - 1));
+  const auto hi_it = valid.begin() + static_cast<Eigen::Index>(
+                                          (hi_percentile / 100.0) * (valid.size() - 1));
+  std::nth_element(valid.begin(), lo_it, valid.end());
+  const double lo = *lo_it;
+  std::nth_element(valid.begin(), hi_it, valid.end());
+  const double hi = *hi_it;
+  const double scale = (hi - lo > 1e-12) ? (out_max - out_min) / (hi - lo) : 0.0;
+  for (double& v : values) {
+    if (!std::isfinite(v) || v < 0.0) {
+      v = -1.0;
+      continue;
+    }
+    double out = out_min + (v - lo) * scale;
+    out = std::min(out_max, std::max(out_min, out));
+    v = out;
+  }
+}
+
+std::vector<Eigen::Index> strideSubsample(Eigen::Index n, int64_t max_points) {
+  std::vector<Eigen::Index> indices;
+  if (n <= 0) return indices;
+  if (max_points <= 0 || n <= max_points) {
+    indices.resize(static_cast<size_t>(n));
+    for (Eigen::Index i = 0; i < n; ++i) indices[static_cast<size_t>(i)] = i;
+    return indices;
+  }
+  const int64_t stride = (n + max_points - 1) / max_points;
+  for (Eigen::Index i = 0; i < n; i += stride) indices.push_back(i);
+  return indices;
+}
+
+}  // namespace bievr
