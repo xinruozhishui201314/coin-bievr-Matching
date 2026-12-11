@@ -207,8 +207,7 @@ Success = `valid` alignment, translation error < 100 mm, rotation error <
 | open field | 5 | yes | 1.0 m / 10 deg | 0/5 | 587.7 | 947.8 | 0.36 | 771 |
 | open field | 5 | yes | 2.0 m / 20 deg | 0/5 | 1887.7 | 2044.3 | 0.36 | 686 |
 
-## 5.2 Loop-closure mode
- (hypothesis search, prior only 3 m / 15 deg)
+## 5.2 Loop-closure mode (hypothesis search, prior only 3 m / 15 deg)
 
 | scene | scans | intensity | success | mean te [mm] | mean re [deg] | hypotheses | time [ms] |
 |---|---|---|---|---|---|---|---|
@@ -221,8 +220,7 @@ Success = `valid` alignment, translation error < 100 mm, rotation error <
 | open field | 5 | no | 0/2 | 3391.2 | 12.52 | 243 | 926 |
 | open field | 5 | yes | 0/2 | 3945.4 | 0.39 | 243 | 1211 |
 
-## 5.3 Degeneracy at the ground truth
- at the ground-truth pose
+## 5.3 Degeneracy at the ground-truth pose
 
 | scene | scans | min scaled eigenvalue | weak directions | condition number |
 |---|---|---|---|---|
