@@ -40,7 +40,6 @@ struct Init {
 
 const Init kInits[] = {{"prior_0.5m_5deg", 0.5, 5.0},
                        {"prior_1.0m_10deg", 1.0, 10.0},
-                       {"prior_2.0m_20deg", 2.0, 20.0},
                        {"no_prior", 0.0, 0.0}};
 
 void writeVec(std::ofstream& out, const std::vector<double>& v) {
@@ -71,9 +70,10 @@ int main(int argc, char** argv) {
   scenes.push_back({"street", scene::makeBuildingScene(2, 50.0)});
   scenes.push_back({"multibuilding", scene::makeMultiBuildingScene(4, 26.0)});
   scenes.push_back({"corridor", scene::makeCorridorScene(5)});
+  scenes.push_back({"industrial", scene::makeIndustrialScene(6, 45.0)});
   scenes.push_back({"openfield", scene::makeDegenerateFieldScene(3)});
 
-  const int trials = 3;
+  const int trials = 4;
   int index = 0;
   for (const SceneEntry& entry : scenes) {
     for (int scans : {1, 5}) {

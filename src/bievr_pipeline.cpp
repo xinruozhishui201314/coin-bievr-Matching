@@ -185,6 +185,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     map_config.use_planarity_check = config.use_planarity_check;
     map_config.planarity_threshold = config.planarity_threshold;
     map_config.min_inplane_ratio = config.min_inplane_ratio;
+    map_config.smooth_radius = std::max(1, config.smooth_radius);
     map_config.use_intensity = use_intensity;
 
     levels[static_cast<size_t>(l)] = std::make_unique<Level>(voxel, pixel, delta, map_config);
@@ -210,6 +211,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     cfg.degeneracy_eigen_ratio = config.degeneracy_eigen_ratio;
     cfg.weak_eigen_ratio = config.weak_degeneracy_ratio;
     cfg.max_source_points = config.max_source_points;
+  cfg.plane_fallback_weight = config.plane_fallback_weight;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
     cfg.min_correspondence_count = 0;

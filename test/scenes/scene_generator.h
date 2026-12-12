@@ -122,6 +122,11 @@ Scene makeBuildingScene(unsigned seed = 2, double size = 50.0);
 /// perpendicular to the street.
 Scene makeMultiBuildingScene(unsigned seed = 4, double spacing = 26.0);
 
+/// Industrial site: warehouses, a container yard (stacked, rotated boxes), pipe
+/// racks and tanks. Dense medium scale structure in both horizontal directions,
+/// which is the regime a LiDAR loop closure actually meets in a plant or a port.
+Scene makeIndustrialScene(unsigned seed = 6, double size = 45.0);
+
 /// Degenerate: an open field with a flat ground plane and only a handful of
 /// poles; yaw and the in-plane translation are barely observable.
 Scene makeDegenerateFieldScene(unsigned seed = 3);

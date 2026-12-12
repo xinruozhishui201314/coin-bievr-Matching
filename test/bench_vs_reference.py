@@ -32,7 +32,7 @@ import time
 
 import numpy as np
 
-INIT_NAMES = ["0.5 m / 5 deg", "1.0 m / 10 deg", "2.0 m / 20 deg", "no prior"]
+INIT_NAMES = ["0.5 m / 5 deg", "1.0 m / 10 deg", "no prior"]
 
 
 def read_case(path):
@@ -218,7 +218,7 @@ def main():
         header = ("| scene | target | " + " | ".join(f"{m} ok / mean te | mean re" for m in methods))
         print(header)
         print("|---|---|" + "---|" * (2 * len(methods)))
-        for scene in ["park", "street", "multibuilding", "corridor", "openfield"]:
+        for scene in ["park", "street", "multibuilding", "industrial", "corridor", "openfield"]:
             for scans in (1, 5):
                 row = [scene, f"{scans} scan" if scans == 1 else f"{scans} scans"]
                 for method in methods:

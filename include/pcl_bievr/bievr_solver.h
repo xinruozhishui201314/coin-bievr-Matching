@@ -59,6 +59,15 @@ struct SolverConfig {
   /// Reject correspondences whose point-to-plane residual exceeds this [m].
   /// <= 0 disables the gate (the robust weight already bounds the influence).
   double max_correspondence_distance = 0.0;
+  /// When a source point finds no usable pixel in any map of the cascade, fall
+  /// back to the *plane* of the finest planar patch that contains it: residual
+  /// n^T (p - c) with the patch normal and centroid (no height image involved, so
+  /// the curvature bias of a coarse image is not introduced). The weight is the
+  /// square root of this factor times the robust weight; 0 disables the term.
+  /// This is what keeps the ~90 % of points that a sparse scan leaves without a
+  /// resolved pixel inside the problem, which is the main accuracy/robustness
+  /// lever against point-to-point/point-to-plane ICP and GICP.
+  double plane_fallback_weight = 0.0;
   /// Only use intensity residuals for points closer than this to the source
   /// sensor origin [m]; <= 0 disables the limit (COIN-BIEVR uses 15 m for Ouster).
   double intensity_max_range = 0.0;

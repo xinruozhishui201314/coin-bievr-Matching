@@ -583,6 +583,25 @@ TEST(multi_building_is_better_conditioned_than_a_parallel_street) {
   CHECK(b.error.translation < 0.05);
 }
 
+// A sparse scan resolves a pixel for only a small fraction of its points. The
+// plane-only fallback must keep the rest in the problem: the reported
+// correspondence ratio has to rise sharply without hurting the estimate.
+TEST(plane_fallback_uses_the_sparse_points) {
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::ScanPair pair = makePair(park, 1);
+
+  bievr::PipelineConfig off;
+  off.plane_fallback_weight = 0.0;
+  bievr::PipelineConfig on;  // default = 0.5
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+
+  CHECK(b.result.correspondence_ratio > 2.0 * a.result.correspondence_ratio);
+  CHECK(b.result.correspondence_ratio > 0.2);
+  CHECK(b.error.translation < 0.02);
+  CHECK_NEAR(on.plane_fallback_weight, 0.5, 1e-12);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

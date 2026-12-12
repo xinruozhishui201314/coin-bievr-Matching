@@ -79,6 +79,25 @@ struct PipelineConfig {
   /// is worth more than the extra correspondences - and is never applied to the
   /// finest level (it only widens the basin of levels >= 1).
   int correspondence_cascade = 1;
+  /// Gaussian smoothing radius (in pixels) of the height/intensity images. The
+  /// masked smoothing is what gives a patch a *support* larger than its occupied
+  /// pixels: with radius 1 the interpolant is defined on 3x3 pixels (0.075 m at
+  /// the default 0.25 m / 0.025 m level), with radius 2 on 5x5. A single scan is
+  /// sparsely sampled relative to a 2.5 cm pixel, so a larger support raises the
+  /// correspondence ratio a lot (see docs/REVIEW.md); the cost is a slightly
+  /// smoother (less sharp) surface model.
+  int smooth_radius = 1;
+  /// Weight of the plane-only fallback (see SolverConfig::plane_fallback_weight).
+  /// The residual is the point-to-plane distance to the finest patch that
+  /// contains the point, used for the points whose pixel is not resolved - which
+  /// at a 2.5 cm pixel is the *majority* of a sparse scan. Measured (3 trials,
+  /// 128x1024, 2 cm noise): the correspondence ratio goes 0.08 -> 0.33 (park
+  /// single scan), 0.14 -> 0.49 (street), 0.06 -> 0.14 (multi-building),
+  /// 0.18 -> 0.46 (industrial), and the error improves or is neutral almost
+  /// everywhere: street single scan from a 0.5 m prior 11.9 -> 7.3 mm, street
+  /// submap 5.4 -> 4.0 mm, multi-building submap 1.5 -> 0.9 mm, industrial
+  /// single scan 2.1 -> 1.7 mm. 0 disables the term.
+  double plane_fallback_weight = 0.5;
   /// Levels coarser than this are dropped (the finest level is always kept).
   /// 0 = derive it from the target extent: ratio * bbox diagonal. A 4 m voxel
   /// only makes sense if the scene is much larger than 4 m.

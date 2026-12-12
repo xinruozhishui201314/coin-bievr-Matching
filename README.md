@@ -81,6 +81,10 @@ the 56x improvement of section 5.5 of the review).
 ## Documentation
 
 * `docs/COMPARISON.md` - **head-to-head against independent implementations**
+  (48 cases, 6 scenes incl. an industrial site, 3 initial guesses): BIEVR is
+  4-15x more accurate than point-to-plane ICP, beats KISS-ICP outright, and
+  against GICP it is comparable at a good prior while winning the cold start
+  (45/48 at 19 mm vs 39/48 at 65 mm).
   (GICP and point-to-plane ICP from `small_gicp`, the official KISS-ICP) on
   bit-identical inputs, with the fairness notes and the honest caveats.
 * `docs/计算逻辑详解.md` - **detailed Chinese walk-through of the whole

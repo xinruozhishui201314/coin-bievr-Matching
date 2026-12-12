@@ -123,6 +123,26 @@ cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
    "more buildings" helps exactly when the surfaces are not parallel, and the
    reported weak direction is what tells the back end which case it is in.
 
+14. **Most points were silently dropped for lack of a pixel.** At a 2.5 cm pixel
+   a sparse scan resolves a pixel for only 6-18 % of its points, so 82-94 % of the
+   scan contributed nothing to the normal equations - the single largest accuracy
+   loss against GICP/ICP, which use everything. Fix: a **plane-only fallback**
+   (`plane_fallback_weight`, default 0.5). A point without a resolved pixel gets
+   the point-to-plane residual of the *finest* patch that contains it
+   (`n^T (p - c)` with the patch normal and centroid). That is exact for a planar
+   patch, so - unlike the multi-scale *image* cascade - it introduces no
+   curvature bias. Correspondence ratio 0.08 -> 0.33 (park single scan),
+   0.14 -> 0.49 (street), 0.06 -> 0.14 (multi-building), 0.18 -> 0.46
+   (industrial); street single scan 11.9 -> 5.1 mm, street submap 5.4 -> 4.5 mm,
+   multi-building submap 1.5 -> 0.8 mm, industrial single scan 4.3 -> 2.0 mm.
+15. **The industrial benchmark scene was registering from inside a tank.** The
+   first version of `makeIndustrialScene` placed a 3 m-radius storage tank around
+   the sensor origin; both scans were then rendered from inside a solid cylinder
+   and *every* method failed even at the exact pose (BIEVR 262 mm). The scene was
+   fixed (tanks moved out of the aisle): 2.0 mm single scan / 1.6 mm submap from
+   a 0.5 m prior. Worth recording because it looked exactly like an algorithm
+   failure.
+
 ## 3. Deliberate deviations from upstream
 
 | upstream COIN-BIEVR | this library | why |

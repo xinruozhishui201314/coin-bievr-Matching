@@ -527,6 +527,58 @@ Scene makeMultiBuildingScene(unsigned seed, double spacing) {
   return scene;
 }
 
+Scene makeIndustrialScene(unsigned seed, double size) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  Scene scene;
+  scene.addGround(0.0, 0.32, 0.18, 2.0);
+
+  // Warehouse: a long shed with a pitched look (two boxes), corrugated walls.
+  scene.addBox(Eigen::Vector3d(-size * 0.32, 8.0, 4.0), Eigen::Vector3d(9.0, 7.0, 4.0), 0.0, 0.6, 0.35,
+               2.6);
+  scene.addBox(Eigen::Vector3d(-size * 0.32, 8.0, 8.6), Eigen::Vector3d(9.2, 7.2, 0.6), 0.0, 0.55,
+               0.3, 2.0);
+
+  // Container yard: stacked and yaw-rotated boxes, the classic port texture.
+  for (int i = 0; i < 12; ++i) {
+    const double x = -size * 0.05 + 12.0 * (i % 4) + 2.0 * uni(rng);
+    const double y = -size * 0.35 + 9.0 * (i / 4) + 1.5 * uni(rng);
+    const double yaw = (uni(rng) - 0.5) * 0.25;
+    const int layers = 1 + static_cast<int>(uni(rng) * 3.0);
+    for (int layer = 0; layer < layers; ++layer) {
+      scene.addBox(Eigen::Vector3d(x, y, 1.3 + 2.6 * layer), Eigen::Vector3d(3.0, 1.2, 1.3), yaw, 0.45,
+                   0.45, 0.9);
+    }
+  }
+
+  // Pipe rack: two levels of parallel pipes plus the supporting columns.
+  for (int i = 0; i < 5; ++i) {
+    const double y = -size * 0.4 + 6.0 * i;
+    for (int k = 0; k < 3; ++k) {
+      const double z = 2.2 + 0.8 * k;
+      scene.addCylinder(Eigen::Vector3d(12.0, y, z), 0.18, 16.0, 0.62, 0.2);
+    }
+    scene.addBox(Eigen::Vector3d(12.0, y, 1.1), Eigen::Vector3d(0.3, 0.3, 1.1), 0.0, 0.5, 0.2);
+  }
+
+  // Tanks (vertical cylinders with a cap), well away from the sensor aisle.
+  for (int i = 0; i < 3; ++i) {
+    const double cx = -16.0 + 10.0 * i;
+    const double cy = -size * 0.32;
+    scene.addCylinder(Eigen::Vector3d(cx, cy, 0.0), 3.0, 9.0, 0.7, 0.12);
+    scene.addEllipsoid(Eigen::Vector3d(cx, cy, 9.0), Eigen::Vector3d(3.0, 3.0, 0.8), 0.7, 0.1, 0.0);
+  }
+  for (int i = 0; i < 6; ++i) {
+    scene.addBox(Eigen::Vector3d(4.0 + 3.0 * (i % 3), 2.0 + 4.0 * (i / 3), 0.7),
+                 Eigen::Vector3d(1.1, 1.1, 0.7), 0.3 * uni(rng), 0.5, 0.4);
+  }
+  // Light poles.
+  for (int i = 0; i < 5; ++i) {
+    scene.addCylinder(Eigen::Vector3d(-4.0 + 9.0 * i, 14.0, 0.0), 0.12, 8.0, 0.4, 0.1);
+  }
+  return scene;
+}
+
 Scene makeDegenerateFieldScene(unsigned seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<double> uni(0.0, 1.0);

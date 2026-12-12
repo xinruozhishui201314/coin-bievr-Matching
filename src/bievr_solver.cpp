@@ -178,6 +178,41 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       break;
     }
     if (voxel == nullptr || map == nullptr) {
+      // 1b) Plane fallback: no map of the cascade resolved a pixel for this
+      //     point, but the finest patch that contains it may still be a good
+      //     local plane. n^T (p - c) is exact for a planar surface, so this adds
+      //     constraints without the (biased) coarse height image. A sparse scan
+      //     leaves most of its points here, so this term is what makes the
+      //     estimate as accurate as a full point-to-plane solve.
+      if (config_.plane_fallback_weight > 0.0 && !maps_.empty()) {
+        const VoxelMap* plane_map = maps_.front();
+        const Voxel* plane_voxel = plane_map->voxelAt(p_W);
+        if (plane_voxel == nullptr) plane_voxel = plane_map->nearestObservedVoxel(p_W);
+        if (plane_voxel != nullptr && plane_voxel->planar) {
+          const Vector3d normal = plane_voxel->normal();
+          const double r_plane = normal.dot(p_W - plane_voxel->centroid());
+          if (config_.max_correspondence_distance <= 0.0 ||
+              std::abs(r_plane) <= config_.max_correspondence_distance) {
+            const double scale = std::sqrt(config_.plane_fallback_weight);
+            const double r_scaled = scale * r_plane;
+            Row6d J_plane = Row6d::Zero();
+            if (jacobians) {
+              J_plane.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+              J_plane.tail<3>() = normal.transpose() * R_T;
+              J_plane *= scale;
+            }
+            ++effective;
+            cost += lossValue(r_scaled, delta_g);
+            if (jacobians) {
+              const double w = lossWeight(r_scaled, delta_g);
+              const Row6d wJ = w * J_plane;
+              H_local.noalias() += wJ.transpose() * J_plane;
+              b_local.noalias() += wJ.transpose() * r_scaled;
+            }
+            continue;
+          }
+        }
+      }
       ++unmatched;
       continue;
     }
