@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Port of COIN-BIEVR's ls_optimizer.cpp to a standalone solver. See
+// docs/PRINCIPLE.md for the derivation of the residuals and Jacobians and
+// docs/REVIEW.md for the review of the numerical logic.
+
+#include "pcl_bievr/bievr_solver.h"
+
+#include "pcl_bievr/bievr_sampling.h"
+
+#include <Eigen/Eigenvalues>
+
+#include <algorithm>
+#include <cmath>
+
+namespace bievr {
+
+namespace {
+using Matrix36 = Eigen::Matrix<double, 3, 6>;
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Robust losses
+// ---------------------------------------------------------------------------
+
+double Solver::lossValue(double r, double delta) const {
+  if (config_.loss == LossType::kHuber) return huberLoss(r, delta);
+  // Geman-McClure: smooth, bounded by 0.5 * delta^2.
+  const double d2 = delta * delta;
+  const double r2 = r * r;
+  return 0.5 * d2 * r2 / (d2 + r2);
+}
+
+double Solver::lossWeight(double r, double delta) const {
+  if (config_.loss == LossType::kHuber) return huberWeight(r, delta);
+  const double d2 = delta * delta;
+  const double q = d2 / (d2 + r * r);
+  return q * q;
+}
+
+double Solver::lossSaturation(double delta) const {
+  return (config_.loss == LossType::kHuber) ? 0.0 : 0.5 * delta * delta;
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+Solver::Solver(const VoxelMap& map, const Matrix3X& source,
+               const std::vector<double>* source_intensities, const SolverConfig& config)
+    : Solver(std::vector<const VoxelMap*>{&map}, source, source_intensities, config) {}
+
+Solver::Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
+               const std::vector<double>* source_intensities, const SolverConfig& config)
+    : Solver(maps, std::vector<const VoxelMap*>{}, source, source_intensities, config) {}
+
+Solver::Solver(const std::vector<const VoxelMap*>& maps,
+               const std::vector<const VoxelMap*>& intensity_maps, const Matrix3X& source,
+               const std::vector<double>* source_intensities, const SolverConfig& config)
+    : maps_(maps), intensity_maps_(intensity_maps), config_(config) {
+  // Optional safety thinning of the source cloud, keeping the intensity channel
+  // index aligned with the points.
+  const Eigen::Index n = source.cols();
+  if (config_.max_source_points > 0 && n > config_.max_source_points) {
+    const std::vector<Eigen::Index> keep =
+        strideSubsample(n, static_cast<int64_t>(config_.max_source_points));
+    source_buffer_.resize(3, static_cast<Eigen::Index>(keep.size()));
+    for (size_t k = 0; k < keep.size(); ++k) {
+      source_buffer_.col(static_cast<Eigen::Index>(k)) = source.col(keep[k]);
+    }
+    source_ = &source_buffer_;
+    if (source_intensities != nullptr && static_cast<Eigen::Index>(source_intensities->size()) == n) {
+      intensity_buffer_.resize(keep.size());
+      for (size_t k = 0; k < keep.size(); ++k) intensity_buffer_[k] = (*source_intensities)[keep[k]];
+      intensities_ = &intensity_buffer_;
+    }
+  } else {
+    source_ = &source;
+    if (source_intensities != nullptr &&
+        static_cast<Eigen::Index>(source_intensities->size()) == n) {
+      intensities_ = source_intensities;
+    }
+  }
+
+  const Eigen::Index m = source_->cols();
+  skew_source_.resize(static_cast<size_t>(m));
+  source_ranges_.resize(static_cast<size_t>(m));
+  for (Eigen::Index i = 0; i < m; ++i) {
+    skew_source_[static_cast<size_t>(i)] = skew(source_->col(i));
+    source_ranges_[static_cast<size_t>(i)] = source_->col(i).norm();
+  }
+
+  // Characteristic length of the problem: the mean range of the source points.
+  // It is the lever arm that converts a rotation into a displacement, so it is
+  // what makes the rotation and translation blocks of H comparable (see
+  // SolverConfig::use_degeneracy_projection).
+  double range_sum = 0.0;
+  int64_t range_count = 0;
+  for (const double r : source_ranges_) {
+    if (std::isfinite(r) && r > 0.0) {
+      range_sum += r;
+      ++range_count;
+    }
+  }
+  characteristic_length_ = (range_count > 0) ? std::max(1e-3, range_sum / static_cast<double>(range_count)) : 1.0;
+
+  use_intensity_ = config_.use_intensity && intensities_ != nullptr &&
+                   config_.intensity_weight > 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// Linearisation
+// ---------------------------------------------------------------------------
+
+double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* stats,
+                         bool penalize_unmatched) const {
+  const bool jacobians = (H != nullptr && b != nullptr);
+  const Matrix3d& R_T = T.linear();
+  const Vector3d& t_T = T.translation();
+  const double delta_g = config_.huber_delta;
+  const double delta_i = config_.huber_delta_intensity;
+  const double w_int = config_.intensity_weight;
+  const bool use_int = use_intensity_;
+
+  double cost = 0.0;
+  int effective = 0;
+  int n_intensity = 0;
+  int unmatched = 0;
+
+  Matrix6d H_local = Matrix6d::Zero();
+  Vector6d b_local = Vector6d::Zero();
+
+  const Eigen::Index n = source_->cols();
+  for (Eigen::Index i = 0; i < n; ++i) {
+    const Vector3d p_W = R_T * source_->col(i) + t_T;
+
+    // 1) correspondence: walk the multi-scale cascade from the finest map. The
+    //    first map that yields a *usable* patch wins: a planar voxel (containing
+    //    voxel, else the closest of the 7 face neighbours), a valid pixel in the
+    //    (smoothed) height image, and - when a gate is configured - a residual
+    //    inside that gate. Fine patches are the accurate ones, coarse patches
+    //    keep sparsely sampled points in the problem.
+    const Voxel* voxel = nullptr;
+    const VoxelMap* map = nullptr;
+    double I_map = 0.0;
+    double grad_x = 0.0;  // d I / d pixel
+    double grad_y = 0.0;
+    double u = 0.0;
+    double v = 0.0;
+    for (const VoxelMap* candidate_map : maps_) {
+      const Voxel* candidate = candidate_map->voxelAt(p_W);
+      if (candidate == nullptr) candidate = candidate_map->nearestObservedVoxel(p_W);
+      if (candidate == nullptr || !candidate->planar) continue;
+      const Vector3d p_img_c = candidate->T_C_W * p_W;
+      const double inv_px_c = candidate_map->invPixelSize();
+      const double u_c = p_img_c.x() * inv_px_c;
+      const double v_c = p_img_c.y() * inv_px_c;
+      double value = 0.0;
+      double gx = 0.0;
+      double gy = 0.0;
+      const bool sampled =
+          jacobians ? sampleMaskedBilinearWithGradient(candidate->bump_smoothed,
+                                                       candidate->weights, u_c, v_c, value, gx, gy)
+                    : sampleMaskedBilinear(candidate->bump_smoothed, candidate->weights, u_c, v_c,
+                                           value);
+      if (!sampled) continue;
+      if (config_.max_correspondence_distance > 0.0 &&
+          std::abs(p_img_c.z() - value) > config_.max_correspondence_distance) {
+        continue;  // try the next (coarser) scale instead of dropping the point
+      }
+      voxel = candidate;
+      map = candidate_map;
+      I_map = value;
+      grad_x = gx;
+      grad_y = gy;
+      u = u_c;
+      v = v_c;
+      break;
+    }
+    if (voxel == nullptr || map == nullptr) {
+      // 1b) Plane fallback: no map of the cascade resolved a pixel for this
+      //     point, but the finest patch that contains it may still be a good
+      //     local plane. n^T (p - c) is exact for a planar surface, so this adds
+      //     constraints without the (biased) coarse height image. A sparse scan
+      //     leaves most of its points here, so this term is what makes the
+      //     estimate as accurate as a full point-to-plane solve.
+      if (config_.plane_fallback_weight > 0.0 && !maps_.empty()) {
+        const VoxelMap* plane_map = maps_.front();
+        const Voxel* plane_voxel = plane_map->voxelAt(p_W);
+        if (plane_voxel == nullptr) plane_voxel = plane_map->nearestObservedVoxel(p_W);
+        if (plane_voxel != nullptr && plane_voxel->planar) {
+          const Vector3d normal = plane_voxel->normal();
+          const double r_plane = normal.dot(p_W - plane_voxel->centroid());
+          if (config_.max_correspondence_distance <= 0.0 ||
+              std::abs(r_plane) <= config_.max_correspondence_distance) {
+            const double scale = std::sqrt(config_.plane_fallback_weight);
+            const double r_scaled = scale * r_plane;
+            Row6d J_plane = Row6d::Zero();
+            if (jacobians) {
+              J_plane.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+              J_plane.tail<3>() = normal.transpose() * R_T;
+              J_plane *= scale;
+            }
+            ++effective;
+            cost += lossValue(r_scaled, delta_g);
+            if (jacobians) {
+              const double w = lossWeight(r_scaled, delta_g);
+              const Row6d wJ = w * J_plane;
+              H_local.noalias() += wJ.transpose() * J_plane;
+              b_local.noalias() += wJ.transpose() * r_scaled;
+            }
+            continue;
+          }
+        }
+      }
+      ++unmatched;
+      continue;
+    }
+    const double inv_px = map->invPixelSize();
+    const Vector3d p_img = voxel->T_C_W * p_W;
+
+    // 2) point-to-plane residual of the height image
+    const double r = p_img.z() - I_map;
+
+    Matrix36 dpo_dxi = Matrix36::Zero();
+    Row6d J = Row6d::Zero();
+    if (jacobians) {
+      const Matrix3d R_CI = voxel->T_C_W.linear() * R_T;  // image <- source
+      dpo_dxi.block<3, 3>(0, 0) = -R_CI * skew_source_[static_cast<size_t>(i)];
+      dpo_dxi.block<3, 3>(0, 3) = R_CI;
+      J = dpo_dxi.row(2);
+      J -= (grad_x * inv_px) * dpo_dxi.row(0) + (grad_y * inv_px) * dpo_dxi.row(1);
+    }
+
+    ++effective;
+    cost += lossValue(r, delta_g);
+    if (jacobians) {
+      const double w = lossWeight(r, delta_g);
+      const Row6d wJ = w * J;
+      H_local.noalias() += wJ.transpose() * J;
+      b_local.noalias() += wJ.transpose() * r;
+    }
+
+    // 4) photometric residual on the same correspondence
+    if (!use_int) continue;
+    const double I_scan = (*intensities_)[static_cast<size_t>(i)];
+    if (I_scan < 0.0) continue;
+    if (config_.intensity_max_range > 0.0 &&
+        source_ranges_[static_cast<size_t>(i)] > config_.intensity_max_range) {
+      continue;
+    }
+    // 4a) Photometric correspondence: prefer a *coarser* patch, whose intensity
+    //     image still resolves the facade pattern; fall back to the geometric
+    //     patch's own image. Only the patch frame and the image are taken from
+    //     the coarse voxel - the geometric residual keeps using the fine patch,
+    //     so the curvature bias of a coarse height image is not introduced.
+    const Voxel* int_voxel = voxel;
+    const VoxelMap* int_map = map;
+    double u_int = u;
+    double v_int = v;
+    for (const VoxelMap* coarse : intensity_maps_) {
+      const Voxel* candidate = coarse->voxelAt(p_W);
+      if (candidate == nullptr) candidate = coarse->nearestObservedVoxel(p_W);
+      if (candidate == nullptr || !candidate->planar) continue;
+      const Vector3d p_img_c = candidate->T_C_W * p_W;
+      const double inv_px_c = coarse->invPixelSize();
+      const double u_c = p_img_c.x() * inv_px_c;
+      const double v_c = p_img_c.y() * inv_px_c;
+      double probe = 0.0;
+      if (!sampleMaskedBilinear(candidate->intensity_smoothed, candidate->intensity_weights, u_c,
+                                v_c, probe)) {
+        continue;
+      }
+      int_voxel = candidate;
+      int_map = coarse;
+      u_int = u_c;
+      v_int = v_c;
+      break;
+    }
+    double I_map_int = 0.0;
+    double grad_int_x = 0.0;
+    double grad_int_y = 0.0;
+    const bool sampled_int =
+        jacobians ? sampleMaskedBilinearWithGradient(int_voxel->intensity_smoothed,
+                                                     int_voxel->intensity_weights, u_int, v_int,
+                                                     I_map_int, grad_int_x, grad_int_y)
+                  : sampleMaskedBilinear(int_voxel->intensity_smoothed, int_voxel->intensity_weights,
+                                         u_int, v_int, I_map_int);
+    if (!sampled_int) continue;
+
+    const Matrix3d R_CI_int = int_voxel->T_C_W.linear() * R_T;
+    const double inv_px_int = int_map->invPixelSize();
+    const double r_int = w_int * (I_scan - I_map_int);
+    ++n_intensity;
+    cost += lossValue(r_int, delta_i);
+    if (jacobians) {
+      // The (u, v) parametrisation of the *coarse* patch is the one that
+      // differentiates, so the geometric derivatives are recomputed in it.
+      Matrix36 dpo_int = Matrix36::Zero();
+      dpo_int.block<3, 3>(0, 0) = -R_CI_int * skew_source_[static_cast<size_t>(i)];
+      dpo_int.block<3, 3>(0, 3) = R_CI_int;
+      const Row6d J_int = -(w_int * inv_px_int) *
+                          (grad_int_x * dpo_int.row(0) + grad_int_y * dpo_int.row(1));
+      const double w = lossWeight(r_int, delta_i);
+      const Row6d wJ = w * J_int;
+      H_local.noalias() += wJ.transpose() * J_int;
+      b_local.noalias() += wJ.transpose() * r_int;
+    }
+  }
+
+  // 5) unmatched points cost the saturation value, so that the objective does not
+  //    jump when a correspondence appears or disappears.
+  if (penalize_unmatched) {
+    cost += static_cast<double>(unmatched) * lossSaturation(delta_g);
+  }
+
+  // 6) optional soft prior towards the pose passed to align()
+  if (config_.prior_translation_weight > 0.0 || config_.prior_rotation_weight > 0.0) {
+    const Vector6d xi = se3Log(T_prior_.inverse() * T);
+    Vector6d w;
+    w << config_.prior_rotation_weight, config_.prior_rotation_weight,
+        config_.prior_rotation_weight, config_.prior_translation_weight,
+        config_.prior_translation_weight, config_.prior_translation_weight;
+    cost += 0.5 * (w.array() * xi.array().square()).sum();
+    if (jacobians) {
+      for (int k = 0; k < 6; ++k) {
+        H_local(k, k) += w(k);
+        b_local(k) += w(k) * xi(k);
+      }
+    }
+  }
+
+  const double inv_n = (n > 0) ? 1.0 / static_cast<double>(n) : 0.0;
+  if (jacobians) {
+    *H = inv_n * H_local;
+    *b = inv_n * b_local;
+  }
+  if (stats != nullptr) {
+    stats->effective = effective;
+    stats->intensity = n_intensity;
+    stats->unmatched = unmatched;
+  }
+  return cost * inv_n;
+}
+
+double Solver::evaluateCost(const Isometry3d& T) const {
+  return linearize(T, nullptr, nullptr, nullptr, true);
+}
+
+void Solver::linearizeAt(const Isometry3d& T, Matrix6d& H, Vector6d& b, int* effective,
+                         int* intensity) const {
+  Stats stats;
+  linearize(T, &H, &b, &stats, true);
+  if (effective != nullptr) *effective = stats.effective;
+  if (intensity != nullptr) *intensity = stats.intensity;
+}
+
+// ---------------------------------------------------------------------------
+// Damped solve with degeneracy projection
+// ---------------------------------------------------------------------------
+
+void Solver::solveDamped(const Matrix6d& H, const Vector6d& b, double lambda,
+                         Vector6d& delta) const {
+  delta.setZero();
+  // Unit-consistent scaling, see SolverConfig::use_degeneracy_projection.
+  const double L = characteristic_length_;
+  Vector6d s;
+  s << 1.0 / L, 1.0 / L, 1.0 / L, 1.0, 1.0, 1.0;
+  Matrix6d H_scaled;
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 6; ++j) H_scaled(i, j) = s(i) * H(i, j) * s(j);
+  }
+  Eigen::SelfAdjointEigenSolver<Matrix6d> solver(H_scaled);
+  if (solver.info() != Eigen::Success) return;
+
+  const Vector6d eigenvalues = solver.eigenvalues();  // ascending
+  const double lmax = eigenvalues(5);
+  if (!(lmax > 0.0)) return;
+
+  Vector6d rhs;
+  for (int i = 0; i < 6; ++i) rhs(i) = s(i) * b(i);
+
+  Vector6d y = Vector6d::Zero();
+  for (int i = 0; i < 6; ++i) {
+    const double lam = std::max(eigenvalues(i), 0.0);
+    if (config_.use_degeneracy_projection && lam <= config_.degeneracy_eigen_ratio * lmax) {
+      // Unobservable direction: keep the initial guess along it.
+      continue;
+    }
+    const Vector6d e = solver.eigenvectors().col(i);
+    y += e * (-e.dot(rhs)) / (lam + lambda * std::max(1.0, lmax));
+  }
+  for (int i = 0; i < 6; ++i) delta(i) = s(i) * y(i);
+}
+
+bool Solver::isConverged(const Vector6d& delta, double relative_cost_change) const {
+  const bool rotation_done = delta.head<3>().norm() < config_.rotation_epsilon;
+  const bool translation_done = delta.tail<3>().norm() < config_.translation_epsilon;
+  const bool cost_done = std::abs(relative_cost_change) < config_.cost_epsilon;
+  return (rotation_done && translation_done) || cost_done;
+}
+
+void Solver::analyzeDegeneracy(const Matrix6d& H) {
+  // Same unit-consistent scaling as solveDamped(); the eigenvalues are
+  // normalised by the largest one so that the reported values are dimensionless
+  // ratios, and the thresholds in SolverConfig apply unchanged.
+  const double L = characteristic_length_;
+  Vector6d s;
+  s << 1.0 / L, 1.0 / L, 1.0 / L, 1.0, 1.0, 1.0;
+  Matrix6d H_scaled;
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 6; ++j) H_scaled(i, j) = s(i) * H(i, j) * s(j);
+  }
+  Eigen::SelfAdjointEigenSolver<Matrix6d> solver(H_scaled);
+  if (solver.info() != Eigen::Success) return;
+  Vector6d eigenvalues = solver.eigenvalues();  // ascending
+  const double lmax = std::max(eigenvalues(5), 0.0);
+  if (lmax > 0.0) {
+    eigenvalues /= lmax;
+  } else {
+    eigenvalues.setZero();
+  }
+  result_.degeneracy_eigenvalues = eigenvalues;
+  for (int c = 0; c < 6; ++c) {
+    Vector6d v;
+    for (int i = 0; i < 6; ++i) v(i) = s(i) * solver.eigenvectors()(i, c);
+    const double norm = v.norm();
+    result_.degeneracy_eigenvectors.col(c) = (norm > 0.0) ? Vector6d(v / norm) : Vector6d::Unit(c);
+  }
+  const double lmin = std::max(eigenvalues(0), 0.0);
+  result_.condition_number = (lmin > 1e-15) ? 1.0 / lmin : std::numeric_limits<double>::infinity();
+  int n_degenerate = 0;
+  int n_weak = 0;
+  for (int i = 0; i < 6; ++i) {
+    if (eigenvalues(i) <= config_.degeneracy_eigen_ratio) ++n_degenerate;
+    if (eigenvalues(i) <= config_.weak_eigen_ratio) ++n_weak;
+  }
+  result_.num_degenerate = n_degenerate;
+  result_.num_weak = n_weak;
+}
+
+// ---------------------------------------------------------------------------
+// Alignment
+// ---------------------------------------------------------------------------
+
+bool Solver::align(Isometry3d& T) {
+  result_ = SolverResult();
+  // Damping is re-derived from the normal equations of this problem; a value
+  // left over from a previous call (or pyramid level) would over-damp the first
+  // steps and can stall the solver immediately.
+  lambda_ = -1.0;
+  const Eigen::Index n = source_->cols();
+  result_.total_points = static_cast<int>(n);
+  T_prior_ = T;
+  if (n == 0) return false;
+
+  const bool penalize = (config_.loss != LossType::kHuber);
+  Matrix6d H = Matrix6d::Zero();
+  Vector6d b = Vector6d::Zero();
+  Stats stats;
+  double cost = linearize(T, &H, &b, &stats, penalize);
+  result_.initial_cost = cost;
+
+  if (lambda_ <= 0.0) {
+    const double max_diag = H.diagonal().cwiseAbs().maxCoeff();
+    lambda_ = (max_diag > 0.0) ? 1e-6 * max_diag : 1e-6;
+  }
+
+  bool converged = false;
+  for (int iter = 0; iter < config_.max_iterations; ++iter) {
+    bool accepted = false;
+    for (int inner = 0; inner < config_.lm_max_iterations; ++inner) {
+      Vector6d delta;
+      solveDamped(H, b, lambda_, delta);
+      if (!delta.allFinite() || delta.isZero(0.0)) break;
+
+      const Isometry3d T_new = T * expUpdate(delta);
+      Stats stats_new;
+      const double cost_new = linearize(T_new, nullptr, nullptr, &stats_new, penalize);
+      // Model decrease of the damped step for relative damping (see solveDamped).
+      const double predicted = 0.5 * delta.dot(lambda_ * (H.diagonal().array() * delta.array()).matrix() - b);
+      if (std::isfinite(cost_new) && cost_new < cost) {
+        const double rel = (cost > 0.0) ? (cost - cost_new) / cost : 0.0;
+        const double rho = (predicted > 1e-18) ? (cost - cost_new) / predicted : 1.0;
+        T = T_new;
+        cost = cost_new;
+        stats = stats_new;
+        if (rho > 0.0) {
+          lambda_ *= std::max(1.0 / 3.0, 1.0 - std::pow(2.0 * rho - 1.0, 3.0));
+        }
+        lambda_ = std::min(std::max(lambda_, 1e-12), 1e12);
+        accepted = true;
+        ++result_.iterations;
+        converged = isConverged(delta, rel);
+        break;
+      }
+      lambda_ *= 2.0;
+      if (lambda_ > 1e12) break;
+    }
+
+    if (!accepted) {
+      // No damped step decreases the cost any more: stationary point.
+      converged = true;
+      break;
+    }
+    if (converged) break;
+    cost = linearize(T, &H, &b, &stats, penalize);
+  }
+
+  // Final linearisation for diagnostics at the final pose.
+  cost = linearize(T, &H, &b, &stats, penalize);
+  result_.final_cost = cost;
+  result_.effective_points = stats.effective;
+  result_.intensity_points = stats.intensity;
+  result_.correspondence_ratio =
+      (n > 0) ? static_cast<double>(stats.effective) / static_cast<double>(n) : 0.0;
+  analyzeDegeneracy(H);
+  result_.H = H;
+  result_.converged = converged;
+  result_.valid = converged && stats.effective >= config_.min_correspondence_count &&
+                  result_.correspondence_ratio >= config_.min_correspondence_ratio;
+  return result_.valid;
+}
+
+}  // namespace bievr

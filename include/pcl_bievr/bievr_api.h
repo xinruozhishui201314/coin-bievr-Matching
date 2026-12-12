@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// PCL-style registration front end *without* a PCL dependency.
+//
+// The API mirrors `pcl::Registration`
+//   setInputSource() / setInputTarget() / align() / getFinalTransformation()
+// so that code written against the PCL adapter (`pcl::BIEVRRegistration`, see
+// pcl/bievr_registration.h) can also be built without PCL, e.g. inside a
+// ROS-independent back end or a unit test. `pcl::BIEVRRegistration` is a thin
+// wrapper around this class.
+//
+// Example (loop-closure matching of a query keyframe against a submap):
+// \code
+//   bievr::Registration reg;
+//   reg.setInputTarget(submap_points, &submap_intensities);
+//   reg.setInputSource(query_points, &query_intensities);
+//   reg.setInputVoxelSize(0.5);
+//   reg.setUseIntensity(true);              // needs intensity on both clouds
+//   reg.setSearchInitialGuess(true, 8.0, 30.0);   // unknown yaw/offset
+//   if (reg.align(prior) && reg.isAlignmentValid()) {
+//     Eigen::Isometry3d T_target_source = reg.getFinalTransformation();
+//     double ratio = reg.getCorrespondenceRatio();
+//     int weak = reg.getNumWeakDirections();      // 0..6, reject if large
+//   }
+// \endcode
+
+#ifndef PCL_BIEVR_BIEVR_API_H_
+#define PCL_BIEVR_BIEVR_API_H_
+
+#include <cstdint>
+#include <vector>
+
+#include "pcl_bievr/bievr_common.h"
+#include "pcl_bievr/bievr_pipeline.h"
+
+namespace bievr {
+
+class Registration {
+ public:
+  Registration() = default;
+
+  // ------------------------------------------------------------------- inputs
+  /// Target (reference) cloud, 3xN in metres. The data is *not* copied, it must
+  /// stay alive until align() returns. `intensity` (optional) must have one
+  /// entry per point, negative = unknown; passing nullptr disables the
+  /// photometric term (even if setUseIntensity(true)).
+  void setInputTarget(const Matrix3X& target, const std::vector<double>* intensity = nullptr) {
+    target_ = &target;
+    target_intensity_ = intensity;
+  }
+  void setInputTarget(const Matrix3X& target, const std::vector<double>& intensity) {
+    setInputTarget(target, &intensity);
+  }
+  /// Source (query) cloud, 3xM, expressed in the source sensor frame.
+  void setInputSource(const Matrix3X& source, const std::vector<double>* intensity = nullptr) {
+    source_ = &source;
+    source_intensity_ = intensity;
+  }
+  void setInputSource(const Matrix3X& source, const std::vector<double>& intensity) {
+    setInputSource(source, &intensity);
+  }
+
+  // ---------------------------------------------------------------- config
+  /// Voxel edge of the finest pyramid level [m] (default 0.5).
+  void setInputVoxelSize(double voxel_size) {
+    config_.voxel_size = voxel_size;
+    config_.pixel_size = 0.1 * voxel_size;
+  }
+  /// Image pixel edge of the finest level [m] (default voxel_size / 10).
+  void setPixelSize(double pixel) { config_.pixel_size = pixel; }
+  void setNumLevels(int levels) { config_.num_levels = levels; }
+  void setLevelScale(double scale) { config_.level_scale = scale; }
+  void setUsePlanarityCheck(bool on) { config_.use_planarity_check = on; }
+  void setMinInplaneRatio(double ratio) { config_.min_inplane_ratio = ratio; }
+  void setMaxSourcePoints(int64_t n) { config_.max_source_points = n; }
+  void setUseIntensity(bool on) { config_.use_intensity = on; }
+  void setIntensityWeight(double weight) { config_.intensity_weight = weight; }
+  void setNormalizeIntensity(bool on) { config_.normalize_intensity = on; }
+  void setIntensityMaxRange(double range) { config_.intensity_max_range = range; }
+  void setIntensityMaxLevel(int level) { config_.intensity_max_level = level; }
+  void setLossType(LossType loss) { config_.loss = loss; }
+  void setLossDelta(double delta) { config_.loss_delta = delta; }
+  void setMaxIterations(int iterations) { config_.max_iterations = iterations; }
+  void setMaxCorrespondenceDistance(double distance) {
+    config_.max_correspondence_distance = distance;
+  }
+  void setDegeneracyProjection(bool on) { config_.use_degeneracy_projection = on; }
+  void setDegeneracyEigenRatio(double ratio) { config_.degeneracy_eigen_ratio = ratio; }
+  void setWeakEigenRatio(double ratio) { config_.weak_degeneracy_ratio = ratio; }
+  void setMinCorrespondenceRatio(double ratio) { config_.min_correspondence_ratio = ratio; }
+  void setComputeFitnessMetrics(bool on) { config_.compute_fitness_metrics = on; }
+
+  /// Enable/disable the initial-guess search used for loop closure without a
+  /// prior: hypotheses over yaw [-yaw_deg, +yaw_deg] and a translation box of
+  /// half width `translation_range` are scored on the coarsest level.
+  void setSearchInitialGuess(bool on, double translation_range = 0.0, double yaw_deg = 0.0,
+                             int translation_steps = 3, int yaw_steps = 12,
+                             int max_hypotheses = 2) {
+    config_.search_initial_guess = on;
+    config_.search_translation = translation_range;
+    config_.search_yaw_deg = yaw_deg;
+    config_.search_translation_steps = translation_steps;
+    config_.search_yaw_steps = yaw_steps;
+    config_.max_hypotheses = max_hypotheses;
+  }
+
+  const PipelineConfig& getConfig() const { return config_; }
+  PipelineConfig& getConfig() { return config_; }
+
+  // ---------------------------------------------------------------- alignment
+  /// Registers the source against the target, starting from the identity.
+  bool align() { return align(Isometry3d::Identity()); }
+  /// Registers the source against the target, starting from `initial_guess`
+  /// (source -> target frame). Returns the same value as isAlignmentValid().
+  bool align(const Isometry3d& initial_guess);
+
+  // ----------------------------------------------------------------- results
+  bool hasConverged() const { return result_.converged; }
+  /// converged AND enough correspondences (see PipelineConfig).
+  bool isAlignmentValid() const { return result_.valid; }
+  const Isometry3d& getFinalTransformation() const { return result_.T; }
+  const PipelineResult& getResult() const { return result_; }
+
+  double getFitnessScore() const { return result_.fitness_score; }
+  double getInlierRatio() const { return result_.inlier_ratio; }
+  double getCorrespondenceRatio() const { return result_.correspondence_ratio; }
+  /// final_cost / cost at the pose the finest level started from (< 1 = the
+  /// refinement helped).
+  double getCostRatio() const { return result_.cost_ratio; }
+  int getEffectivePoints() const { return result_.effective_points; }
+  int getIterations() const { return result_.iterations; }
+  double getConditionNumber() const { return result_.condition_number; }
+  /// Number of directions that are unobservable (eigenvalue <= ratio * max).
+  int getNumDegenerateDirections() const { return result_.num_degenerate; }
+  /// Number of weakly observable directions (superset of the degenerate ones).
+  int getNumWeakDirections() const { return result_.num_weak; }
+  Vector6d getDegeneracyEigenvalues() const { return result_.degeneracy_eigenvalues; }
+  Matrix6d getDegeneracyEigenvectors() const { return result_.degeneracy_eigenvectors; }
+  bool intensityWasUsed() const { return result_.intensity_used; }
+  double getElapsedTimeMs() const { return result_.elapsed_ms; }
+  const std::vector<LevelReport>& getLevelReports() const { return result_.levels; }
+  const std::vector<double>& getHypothesisCosts() const { return result_.hypothesis_costs; }
+
+ private:
+  const Matrix3X* target_ = nullptr;
+  const Matrix3X* source_ = nullptr;
+  const std::vector<double>* target_intensity_ = nullptr;
+  const std::vector<double>* source_intensity_ = nullptr;
+  PipelineConfig config_;
+  PipelineResult result_;
+};
+
+/// One-shot convenience wrapper (see Registration); geometry only.
+PipelineResult registerClouds(const Matrix3X& target, const Matrix3X& source,
+                              const Isometry3d& initial_guess, const PipelineConfig& config);
+
+/// One-shot convenience wrapper with optional intensity channels.
+PipelineResult registerClouds(const Matrix3X& target, const std::vector<double>* target_intensity,
+                              const Matrix3X& source, const std::vector<double>* source_intensity,
+                              const Isometry3d& initial_guess, const PipelineConfig& config);
+
+}  // namespace bievr
+
+#endif  // PCL_BIEVR_BIEVR_API_H_
