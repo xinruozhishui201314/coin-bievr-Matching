@@ -80,6 +80,9 @@ the 56x improvement of section 5.5 of the review).
 
 ## Documentation
 
+* `docs/COMPARISON.md` - **head-to-head against independent implementations**
+  (GICP and point-to-plane ICP from `small_gicp`, the official KISS-ICP) on
+  bit-identical inputs, with the fairness notes and the honest caveats.
 * `docs/计算逻辑详解.md` - **detailed Chinese walk-through of the whole
   computation** (data flow, patch fitting, residuals and Jacobians, LM, pyramid
   and correspondence cascade, degeneracy, validity, parameters, complexity,

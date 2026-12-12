@@ -82,7 +82,14 @@ target_link_libraries(bievr_test_scenes PUBLIC bievr)
 # ------------------------------------------------------------------------------
 if(BIEVR_BUILD_TESTS)
   enable_testing()
-  add_executable(test_bievr test/test_bievr.cpp)
+  # Reference-comparison dumper (see docs/COMPARISON.md): writes the clouds, the
+# ground truth and the initial guesses of the benchmark cases to disk so that
+# test/bench_vs_reference.py can run small_gicp / KISS-ICP on the same bytes.
+add_executable(dump_pairs test/dump_pairs.cpp)
+target_link_libraries(dump_pairs PRIVATE bievr_test_scenes)
+target_include_directories(dump_pairs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(test_bievr test/test_bievr.cpp)
   target_link_libraries(test_bievr PRIVATE bievr_test_scenes)
   add_test(NAME bievr_unit_and_accuracy COMMAND test_bievr)
 endif()
