@@ -161,17 +161,41 @@ struct PipelineConfig {
   // -------------------------------------------------------- initial guess search
   /// Score a set of hypotheses around the initial guess on the coarsest level.
   /// Enable this for loop-closure matching without a prior.
-  bool search_initial_guess = false;
+  bool search_initial_guess = true;
   /// Half width of the (xyz) translation search box [m]; 0 disables that axis.
   double search_translation = 0.0;
   /// Half width of the yaw search [deg].
-  double search_yaw_deg = 0.0;
+  double search_yaw_deg = 12.0;
   /// Number of samples per translation axis (odd; 1 = centre only).
   int search_translation_steps = 1;
   /// Number of yaw samples (1 = centre only).
-  int search_yaw_steps = 1;
+  int search_yaw_steps = 5;
   /// How many of the best hypotheses are refined through the full pyramid.
-  int max_hypotheses = 1;
+  int max_hypotheses = 2;
+  /// Level used to *score* the sweep candidates before refining them (0 = the
+  /// finest, -1 = auto = level 1). Scoring on the coarsest level alone is blind
+  /// to yaw: at 2 m patches a ground-dominated scene is flat in yaw, so the sweep
+  /// would prune the very candidate that carries the answer. The final choice
+  /// between refined candidates is always made on the finest level's cost.
+  int search_score_level = -1;
+  /// Run only the sweep candidates whose scoring beats the direct solve by
+  /// `search_improvement_margin`, instead of refining them unconditionally. It is
+  /// off by default: the level-`search_score_level` cost cannot see a
+  /// ground-dominated yaw error (the park's 0.5 m patches are still flat in yaw),
+  /// so the on-demand test misses exactly the case the sweep exists for. The cost
+  /// of the always-on sweep is one scoring pass plus `max_hypotheses` pyramid
+  /// refinements (measured: 1.2 s -> 2.1-3.4 s per alignment).
+  bool search_on_demand = false;
+  /// The sweep's best candidate must score at least this fraction of the direct
+  /// solve's cost on `search_score_level` before the (expensive) full
+  /// refinements are run. 0.9 = "10 % better".
+  double search_improvement_margin = 0.9;
+  /// A refined sweep candidate replaces the direct solve only if its finest-level
+  /// cost is at most this fraction of the direct solve's. 1.0 = "any improvement
+  /// wins"; a stricter 0.98 was measured to throw away the biggest sweep win
+  /// (street single scan 2.3 -> 11.0 mm), because that candidate only beats the
+  /// direct solve by ~1.5 % while sitting 8 mm closer to the truth.
+  double search_accept_margin = 1.0;
   /// Iterations allowed while scoring a hypothesis.
   int search_iterations = 8;
 

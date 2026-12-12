@@ -263,6 +263,13 @@ def main():
 
 
 def _version(module_name):
+    """Version of an installed distribution, falling back to the module attribute."""
+    try:
+        import importlib.metadata
+
+        return importlib.metadata.version(module_name.replace("_", "-"))
+    except Exception:
+        pass
     try:
         module = __import__(module_name)
         return getattr(module, "__version__", "?")

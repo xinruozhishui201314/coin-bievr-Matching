@@ -41,8 +41,11 @@ reg.align(prior);                   // Eigen::Isometry3d
 * **Coarse-to-fine pyramid** (0.25 / 0.5 / 1.0 / 2.0 m voxels): the convergence basin
   grows from ~0.5 m to 1-3 m, so a loop-closure prior does not need to be
   centimetre accurate.
-* **Initial-guess search** over yaw and translation hypotheses scored on the
-  coarsest level: for a prior of only a few metres / tens of degrees.
+* **Yaw-sweep multi-hypothesis search** (on by default): a +-12 deg, 5-step yaw
+  sweep is scored on the 0.5 m level and the best two candidates are refined
+  through the pyramid. It is what makes a ground-dominated prior with a 20 deg
+  yaw error converge (0/8 -> 8/8 in the test suite) instead of settling into a
+  valid-looking but wrong local minimum.
 * **No IMU, no de-distortion, no ROS.** The input clouds are assumed already
   de-distorted; unobservable directions are handled by eigen-projection of the
   normal equations instead of an inertial prior.
@@ -62,7 +65,9 @@ reg.align(prior);                   // Eigen::Isometry3d
 | building block | 5-scan submap | 1.0 m / 10 deg | 5/5 | 2.1 mm |
 | building block | single scan | 0.2 m / 2 deg | 5/5 | 8.2 mm |
 | building block | single scan | 1.0 m / 10 deg | 4/5 | 223 mm (1 failure) |
-| building block, prior 3 m / 15 deg, search on | 5-scan submap | 3 m / 15 deg | 2/2 | 6.0 mm |
+| building block, prior 3 m / 15 deg, yaw sweep on | 5-scan submap | 3 m / 15 deg | 2/2 | 6.0 mm |
+| park / street / multi-building / industrial, prior 2 m / 20 deg, yaw sweep on | 5-scan submap | 2.0 m / 20 deg | 8/8 | 0.9-2.2 mm |
+| the same four scenes, yaw sweep off | 5-scan submap | 2.0 m / 20 deg | 0/8 | 1609-2429 mm |
 
 A street with two parallel building rows is observationally a corridor along its
 axis (weakest scaled eigenvalue 4.9e-3 against 1.9e-2 for the park); a grid of
@@ -73,18 +78,20 @@ only helps when the facades are not parallel, with the measured attempts that di
 
 Full tables (including the deliberately degenerate corridor and open-field
 scenes, timings and diagnostics): [docs/REVIEW.md](docs/REVIEW.md).
-Runtime: 0.8-1.2 s per scan-to-scan alignment, 1.3-1.8 s for a 5-scan submap,
-2.1-3.9 s for the 243-hypothesis search, single core (a four-level pyramid at a
-0.25 m finest voxel costs ~2x the old three-level 0.5 m configuration and buys
-the 56x improvement of section 5.5 of the review).
+Runtime: 1.2-1.9 s per alignment with the search disabled, 2.1-3.4 s with the
+default yaw sweep, single core (a four-level pyramid at a 0.25 m finest voxel
+costs ~2x the old three-level 0.5 m configuration and buys the 56x improvement of
+section 5.5 of the review; the sweep buys the 20 deg yaw basin for another 1 s).
 
 ## Documentation
 
 * `docs/COMPARISON.md` - **head-to-head against independent implementations**
   (48 cases, 6 scenes incl. an industrial site, 3 initial guesses): BIEVR is
-  4-15x more accurate than point-to-plane ICP, beats KISS-ICP outright, and
-  against GICP it is comparable at a good prior while winning the cold start
-  (45/48 at 19 mm vs 39/48 at 65 mm).
+  4-20x more accurate than point-to-plane ICP, beats KISS-ICP outright, and
+  against GICP it is comparable at a good prior while winning the basin
+  (20 deg yaw error 8/8 vs 0/8), the cold start (43/48 at 32 mm vs 39/48 at
+  65 mm) and the degenerate scenes. Overall 115/144 successes against 102 for
+  GICP (1 m gate) and 107 for point-to-plane ICP.
   (GICP and point-to-plane ICP from `small_gicp`, the official KISS-ICP) on
   bit-identical inputs, with the fairness notes and the honest caveats.
 * `docs/计算逻辑详解.md` - **detailed Chinese walk-through of the whole

@@ -482,3 +482,76 @@ pose. What separates the corridor from the park is not the ratio but
 A back end should therefore combine `valid` with `num_weak == 0` and its own
 odometry covariance, and treat the corridor/field rows as a known limitation
 (section 4).
+
+---
+
+## 7. Round 5: the yaw basin, and how the sweep was mis-measured
+
+### 7.1 The bug that hid the feature
+
+Round 4 concluded "a pure sensor-yaw error of ~10 deg on a ground-dominated park
+does not converge, the fix would be a yaw sweep". The sweep had in fact been
+implemented, but `PipelineConfig::search_initial_guess` defaults to `false`, and
+the sweep was gated on it. Every "sweep on" run therefore executed a plain direct
+solve; three experiments were spent on rows whose `num_hypotheses` was 1.0 in
+every cell, which is exactly the signature of the gate never opening. The lesson
+recorded in the code comments and below: **check `num_hypotheses` before believing
+any search result**.
+
+### 7.2 Why "on demand" was the wrong trigger
+
+The first repair attempt kept the sweep behind a trigger that looked for evidence
+of failure (weak direction in H, non-converged solve, correspondence ratio below
+the validity gate). Measured at 2.0 m + 20 deg yaw it rescued only the
+multi-building scene; park, street and industrial still failed 0/2 at 1.6-2.4 m.
+The reason is structural: a ground-dominated scene has an *excellent* optimum
+20 deg away. The solve converges, `valid` is true, `num_weak` is 0, the level-1
+cost is low - nothing in the failure vocabulary fires. Testing a candidate's
+score on the 0.5 m level against the direct solve's cost did not help either:
+on the park the 0.5 m patches are flat in yaw too, so both score the same.
+
+The sweep is therefore **on by default and unconditional**, with the cheap
+scoring pass always run and `max_hypotheses` (2) full pyramid refinements.
+Measured effect, 5-scan targets, 2.0 m + 20 deg prior, 2 trials each:
+
+| scene | direct solve | sweep (default) |
+|---|---|---|
+| park | 0/2, 1609 mm, 14.7 deg | 2/2, 1.3 mm, 0.00 deg |
+| street | 0/2, 2088 mm, 18.6 deg | 2/2, 2.2 mm, 0.03 deg |
+| multi-building | 0/2, 1958 mm, 19.8 deg | 2/2, 0.9 mm, 0.00 deg |
+| industrial | 0/2, 2429 mm, 22.1 deg | 2/2, 1.6 mm, 0.02 deg |
+
+8/8 where it was 0/8, at 2.1-3.4 s instead of 1.2-1.9 s per alignment.
+
+### 7.3 Things that did *not* need to change
+
+* **Two hypotheses are enough.** k = 1, 2, 3, 5 give the same successes and the
+  same errors on the 20 deg cases (k = 1 already fixes park/industrial; the
+  street case fails identically for all k). k = 2 is kept as cheap insurance.
+* **`search_accept_margin` must stay 1.0.** A 2 % margin (accept a candidate only
+  if it is 2 % cheaper) silently discards the biggest sweep win: street single
+  scan with a healthy 0.5 m / 5 deg prior is 2.3 mm with the margin at 1.0 and
+  11.0 mm at 0.98, because that candidate wins by only ~1.5 % of cost while
+  being 8 mm closer to the truth. The finest-level cost is a monotonically
+  related but not perfectly aligned proxy for pose error.
+* **Five pyramid levels** were re-tested as an alternative to the sweep. They do
+  rescue the 2.0 m + 20 deg street case on their own (2/2, 2.2 mm), but they
+  lose single-scan accuracy on the well-conditioned scenes (two park seeds drop
+  out of tolerance), and with the sweep on they add nothing. Four levels stay.
+* **Plane fallback and the sweep compose**: the fallback raises the
+  correspondence ratio (0.08 -> 0.33 park, 0.14 -> 0.49 street, 0.06 -> 0.14
+  multi-building, 0.18 -> 0.46 industrial), which is what gives the *scoring*
+  pass enough support to rank candidates at 0.5 m.
+
+### 7.4 Where BIEVR still loses
+
+* GICP is 1-6 mm more accurate on a good prior (worst cell: street single scan
+  1.3 vs 7.8 mm), because it keeps a per-point covariance instead of one
+  correspondence per 0.25 m patch.
+* A **30 deg** yaw error is outside the +-12 deg sweep and still fails on park,
+  street and industrial (0/2, 1.0-2.6 m). Widening the sweep is linear in
+  runtime; a yaw histogram over the coarse level would be the principled fix and
+  is not implemented.
+* Runtime is 14x GICP and 33x KISS-ICP per alignment.
+* Everything here is synthetic: identical clouds, analytic truth, no real
+  multipath/dynamics/intensity-calibration artefacts.

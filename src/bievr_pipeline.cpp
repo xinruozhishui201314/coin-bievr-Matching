@@ -219,119 +219,38 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   };
 
   // ------------------------------------------------------------- hypotheses
-  std::vector<Isometry3d> hypotheses;
-  if (!config.search_initial_guess) {
-    hypotheses.push_back(initial_guess);
-  } else {
-    const int yaw_steps = std::max(1, config.search_yaw_steps);
-    const int trans_steps = std::max(1, config.search_translation_steps);
-    const bool translate = config.search_translation > 0.0;
-    const double yaw_range = config.search_yaw_deg * M_PI / 180.0;
-    const auto sample = [](int steps, int i, double range) {
-      if (steps <= 1) return 0.0;
-      return -range + 2.0 * range * static_cast<double>(i) / static_cast<double>(steps - 1);
-    };
-    for (int yi = 0; yi < yaw_steps; ++yi) {
-      const double yaw = sample(yaw_steps, yi, yaw_range);
-      if (!translate) {
-        Vector6d xi = Vector6d::Zero();
-        xi(2) = yaw;
-        hypotheses.push_back(initial_guess * expUpdate(xi));
-        continue;
-      }
-      for (int xi_step = 0; xi_step < trans_steps; ++xi_step) {
-        const double dx = sample(trans_steps, xi_step, config.search_translation);
-        for (int yi_step = 0; yi_step < trans_steps; ++yi_step) {
-          const double dy = sample(trans_steps, yi_step, config.search_translation);
-          for (int zi_step = 0; zi_step < trans_steps; ++zi_step) {
-            const double dz = sample(trans_steps, zi_step, config.search_translation);
-            Vector6d xi = Vector6d::Zero();
-            xi(2) = yaw;
-            xi(3) = dx;
-            xi(4) = dy;
-            xi(5) = dz;
-            hypotheses.push_back(initial_guess * expUpdate(xi));
-          }
-        }
-      }
-    }
-  }
-  result.num_hypotheses = static_cast<int>(hypotheses.size());
-  std::vector<Isometry3d> hypothesis_poses = hypotheses;
-  std::vector<double> hypothesis_costs(hypotheses.size(),
-                                      std::numeric_limits<double>::infinity());
+  // A candidate is refined through the whole pyramid; the *selection* between
+  // candidates is done on the finest level's robust cost (that is the quantity we
+  // actually care about), while the *pruning* of a large sweep is done on a
+  // medium level - scoring on the coarsest level alone cannot tell a yaw error
+  // from a good pose once the ground patch is larger than the rotation lever arm
+  // (measured: a parked-car park is flat in yaw at 2 m voxels but not at 1 m).
+  struct Refined {
+    Isometry3d pose = Isometry3d::Identity();
+    SolverResult last;
+    std::vector<LevelReport> reports;
+  };
 
   const int coarse = num_levels - 1;
+  const int score_level =
+      std::min(std::max(0, config.search_score_level < 0 ? 1 : config.search_score_level), coarse);
   const Level& coarse_level = *levels[static_cast<size_t>(coarse)];
 
-  // Phase 1: score the hypotheses on the coarsest level with a subsample.
-  if (hypotheses.size() > 1) {
-    Matrix3X search_points;
-    std::vector<double> search_intensity;
-    {
-      // A small, fixed subsample keeps the scoring cost per hypothesis low and
-      // identical across hypotheses (so the costs are comparable).
-      const double leaf = coarse_level.voxel * std::max(1.0, config.source_leaf_scale) * 2.0;
-      gridThin(coarse_level.source, use_intensity ? &coarse_level.intensity : nullptr, leaf,
-               config.max_search_points, search_points,
-               use_intensity ? &search_intensity : nullptr);
-    }
-    for (size_t h = 0; h < hypotheses.size(); ++h) {
-      Solver solver(coarse_level.map, search_points,
-                    use_intensity ? &search_intensity : nullptr,
-                    make_solver_config(coarse_level, coarse, config.search_iterations));
-      Isometry3d T = hypotheses[h];
-      solver.align(T);
-      hypothesis_poses[h] = T;
-      hypothesis_costs[h] = solver.result().final_cost;
-    }
-    result.hypothesis_costs = hypothesis_costs;
-  } else {
-    result.hypothesis_costs = hypothesis_costs;
-  }
-
-  // Pick the hypotheses that are refined through the whole pyramid.
-  std::vector<size_t> order(hypotheses.size());
-  for (size_t h = 0; h < order.size(); ++h) order[h] = h;
-  if (hypotheses.size() > 1) {
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-      return hypothesis_costs[a] < hypothesis_costs[b];
-    });
-  }
-  const size_t refine_count =
-      static_cast<size_t>(std::max(1, std::min<int>(config.max_hypotheses,
-                                                    static_cast<int>(order.size()))));
-
-  // Phase 2: coarse-to-fine refinement of the selected hypotheses.
-  double best_cost = std::numeric_limits<double>::infinity();
-  Isometry3d best_pose = initial_guess;
-  SolverResult best_solver_result;
-  std::vector<LevelReport> best_reports;
-  int best_hypothesis = 0;
-  bool have_best = false;
-
-  for (size_t rank = 0; rank < refine_count; ++rank) {
-    const size_t h = order[rank];
-    Isometry3d T = hypothesis_poses[h];
-    std::vector<LevelReport> reports(static_cast<size_t>(num_levels));
-    SolverResult last;
+  const auto refine = [&](const Isometry3d& start) {
+    Refined out;
+    Isometry3d T = start;
+    out.reports.resize(static_cast<size_t>(num_levels));
     for (int l = num_levels - 1; l >= 0; --l) {
       Level& level = *levels[static_cast<size_t>(l)];
       if (level.source.cols() == 0) continue;
       // Multi-scale correspondence cascade: this level plus the coarser ones.
       std::vector<const VoxelMap*> cascade;
-      const int cascade_levels =
-          (l == 0) ? 1 : std::max(1, config.correspondence_cascade);
+      const int cascade_levels = (l == 0) ? 1 : std::max(1, config.correspondence_cascade);
       for (int c = l; c < num_levels && c < l + cascade_levels; ++c) {
         cascade.push_back(&levels[static_cast<size_t>(c)]->map);
       }
-      // Photometric correspondences come from *coarser* patches when a
-      // photometric scale offset is configured: a texture pattern (a 2.4 m
-      // window grid, brick courses, foliage) is invisible inside a fine patch,
-      // so the fine intensity image is flat and its Jacobian vanishes. The
-      // coarse patch's height image is never used, only its intensity image and
-      // its (u, v) frame, so the curvature bias of a coarse geometric patch does
-      // not enter the estimate.
+      // Photometric correspondences from coarser patches (see
+      // photometric_level_offset); the geometric residual always uses this level.
       std::vector<const VoxelMap*> intensity_maps;
       if (use_intensity && config.photometric_level_offset > 0) {
         for (int c = l + config.photometric_level_offset; c < num_levels; ++c) {
@@ -342,7 +261,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
                     use_intensity ? &level.intensity : nullptr,
                     make_solver_config(level, l, config.max_iterations));
       solver.align(T);
-      last = solver.result();
+      out.last = solver.result();
       LevelReport report;
       report.level = l;
       report.voxel_size = level.voxel;
@@ -350,24 +269,114 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       report.loss_delta = level.delta;
       report.map_voxels = static_cast<int>(level.map.numObservedVoxels());
       report.source_points = static_cast<int>(level.source.cols());
-      report.iterations = last.iterations;
-      report.converged = last.converged;
-      report.valid = last.valid;
-      report.initial_cost = last.initial_cost;
-      report.final_cost = last.final_cost;
-      report.correspondence_ratio = last.correspondence_ratio;
-      report.effective_points = last.effective_points;
-      reports[static_cast<size_t>(l)] = report;
+      report.iterations = out.last.iterations;
+      report.converged = out.last.converged;
+      report.valid = out.last.valid;
+      report.initial_cost = out.last.initial_cost;
+      report.final_cost = out.last.final_cost;
+      report.correspondence_ratio = out.last.correspondence_ratio;
+      report.effective_points = out.last.effective_points;
+      out.reports[static_cast<size_t>(l)] = report;
     }
-    if (!have_best || last.final_cost < best_cost) {
-      have_best = true;
-      best_cost = last.final_cost;
-      best_pose = T;
-      best_solver_result = last;
-      best_reports = reports;
-      best_hypothesis = static_cast<int>(h);
+    out.pose = T;
+    return out;
+  };
+
+  // Which of two refined candidates wins: a usable solve first, then the lower
+  // finest-level cost.
+  const auto better = [](const Refined& a, const Refined& b) {
+    if (a.last.valid != b.last.valid) return a.last.valid;
+    return a.last.final_cost < b.last.final_cost;
+  };
+
+  // Phase 0: the direct solve from the caller's initial guess.
+  Refined best = refine(initial_guess);
+  int used_hypotheses = 1;
+  int best_hypothesis = 0;
+  std::vector<double> hypothesis_costs(1, best.last.final_cost);
+
+  // Phase 1: a yaw sweep scored on `search_score_level`. Scoring is cheap (one
+  // solve per candidate on that level), so it always runs; the expensive full
+  // refinements only run when the sweep finds a candidate that scores better
+  // than the direct solve did on the same level. That test is what catches a
+  // confident-but-wrong local minimum (a pure yaw error over a ground-dominated
+  // scene converges to a valid pose 5-20 deg off), which no validity flag or
+  // weak-direction count can see.
+  const bool want_search = config.search_initial_guess && config.search_yaw_deg > 0.0 &&
+                           config.search_yaw_steps > 1;
+  if (want_search) {
+    const int yaw_steps = std::max(2, config.search_yaw_steps);
+    const int trans_steps = std::max(1, config.search_translation_steps);
+    const bool translate = config.search_translation > 0.0;
+    const double yaw_range = config.search_yaw_deg * M_PI / 180.0;
+    const auto sample = [](int steps, int i, double range) {
+      if (steps <= 1) return 0.0;
+      return -range + 2.0 * range * static_cast<double>(i) / static_cast<double>(steps - 1);
+    };
+
+    std::vector<Isometry3d> candidates;
+    std::vector<double> candidate_costs;
+    const Level& score = *levels[static_cast<size_t>(score_level)];
+    Matrix3X score_points;
+    std::vector<double> score_intensity;
+    gridThin(score.source, use_intensity ? &score.intensity : nullptr,
+             score.voxel * std::max(1.0, config.source_leaf_scale) * 2.0, config.max_search_points,
+             score_points, use_intensity ? &score_intensity : nullptr);
+
+    for (int yi = 0; yi < yaw_steps; ++yi) {
+      const double yaw = sample(yaw_steps, yi, yaw_range);
+      for (int ti = 0; ti < trans_steps; ++ti) {
+        Vector6d xi = Vector6d::Zero();
+        xi(2) = yaw;
+        if (translate) xi(3) = sample(trans_steps, ti, config.search_translation);
+        if (std::abs(yaw) < 1e-9 && (!translate || std::abs(xi(3)) < 1e-9)) continue;  // = direct
+        Isometry3d T = initial_guess * expUpdate(xi);
+        Solver solver(score.map, score_points, use_intensity ? &score_intensity : nullptr,
+                      make_solver_config(score, score_level, config.search_iterations));
+        solver.align(T);
+        candidates.push_back(T);
+        candidate_costs.push_back(solver.result().final_cost);
+      }
+    }
+
+    std::vector<size_t> order(candidates.size());
+    for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return candidate_costs[a] < candidate_costs[b]; });
+
+    const double direct_score =
+        (static_cast<size_t>(score_level) < best.reports.size())
+            ? best.reports[static_cast<size_t>(score_level)].final_cost
+            : std::numeric_limits<double>::infinity();
+    const bool sweep_is_promising =
+        !order.empty() && candidate_costs[order[0]] < config.search_improvement_margin * direct_score;
+    if (!config.search_on_demand || sweep_is_promising) {
+      const size_t refine_count = std::min<size_t>(
+          order.size(), static_cast<size_t>(std::max(1, config.max_hypotheses)));
+      for (size_t rank = 0; rank < refine_count; ++rank) {
+        const size_t k = order[rank];
+        Refined candidate = refine(candidates[k]);
+        hypothesis_costs.push_back(candidate_costs[k]);
+        ++used_hypotheses;
+        // A sweep candidate has to beat the direct solve by a margin: on a
+        // well-conditioned scene the two land in the same basin and picking the
+        // marginally cheaper cost would only add noise to an already good pose.
+        if (better(candidate, best) &&
+            candidate.last.final_cost < config.search_accept_margin * best.last.final_cost) {
+          best = candidate;
+          best_hypothesis = static_cast<int>(hypothesis_costs.size()) - 1;
+        }
+      }
     }
   }
+
+  // ------------------------------------------------------------- assemble
+  const Isometry3d& best_pose = best.pose;
+  const SolverResult& best_solver_result = best.last;
+  const std::vector<LevelReport>& best_reports = best.reports;
+  const double best_cost = best.last.final_cost;
+  result.hypothesis_costs = hypothesis_costs;
+  result.num_hypotheses = used_hypotheses;
 
   // -------------------------------------------------------------- assemble
   result.T = best_pose;
