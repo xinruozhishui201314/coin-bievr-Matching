@@ -68,6 +68,48 @@ struct SolverConfig {
   /// resolved pixel inside the problem, which is the main accuracy/robustness
   /// lever against point-to-point/point-to-plane ICP and GICP.
   double plane_fallback_weight = 0.0;
+  /// Weight of the *unstructured* fallback, i.e. the residual used where no
+  /// planar patch exists at all (grass, foliage, trunks, poles, rubble - the
+  /// scene types where a point-to-plane model has nothing to fit). Two cases,
+  /// both decided from the PCA of the points inside the target voxel:
+  ///
+  ///   * 1-D voxel (`sqrt(lambda1) < line_spread_ratio * voxel_size`): the
+  ///     points lie along a line, e.g. a trunk/pole crossing the voxel, or a
+  ///     single scan ring on a curved surface. The line *position* is well
+  ///     determined, so the two residuals perpendicular to it (`e0`, `e1`) are
+  ///     point-to-line distances: exact, unbiased, and they add exactly the
+  ///     constraint a pole gives (2 of 3 translations).
+  ///   * anything else (a "blob", e.g. a crown or a grass tuft): only
+  ///     point-to-centroid residuals are available, which are quantised to half
+  ///     a voxel and therefore *biased*; they are added with
+  ///     `blob_weight` (0 = off by default) and only along the voxel's principal
+  ///     axes, which is GICP's whitening without the k-NN search.
+  ///
+  /// Both are only reached when the height image *and* the planar fallback
+  /// failed, so they never perturb a well-conditioned scene. 0 disables the
+  /// whole term.
+  double line_weight = 0.0;
+  double blob_weight = 0.0;
+  /// A voxel is treated as 1-D when the in-plane spread is below this fraction
+  /// of the voxel edge (`sqrt(lambda1) < ratio * voxel_size`).
+  double line_spread_ratio = 0.35;
+  /// Weight of the *second* (in-plane) axis of a 1-D voxel. A single scan ring
+  /// crossing a ground voxel is 1-D: its minimum-variance axis is the surface
+  /// normal (a valid point-to-plane constraint) but its in-plane perpendicular is
+  /// a *tangential* direction of the surface, and constraining that forbids
+  /// sliding along the ground - which is what turned the open field into a 3.6 m
+  /// error. Kept separate and 0 by default: only the well-determined axis is used.
+  double line_perp_weight = 0.0;
+  /// Minimum number of target points a voxel needs before its PCA is trusted for
+  /// the unstructured fallback (the map's own `min_points_per_voxel`).
+  int structure_min_points = 4;
+  /// Only use the unstructured fallback on maps whose voxel is at most this large
+  /// [m]; <= 0 means "any size". This matters: at a 1-2 m coarse voxel a flat
+  /// open field is full of thin slivers that *look* 1-D, and their centroid-based
+  /// residuals are biased by up to half the voxel, which is what turned a
+  /// 172 mm open-field error into 3.6 m in the first measurement. The pipeline
+  /// therefore enables the term only on the finest level.
+  double structure_max_voxel = 0.0;
   /// Only use intensity residuals for points closer than this to the source
   /// sensor origin [m]; <= 0 disables the limit (COIN-BIEVR uses 15 m for Ouster).
   double intensity_max_range = 0.0;

@@ -680,3 +680,114 @@ So the honest statement is: BIEVR's basin is ~1-2 m / 20 deg inside its own
 pipeline, not "global"; inside that basin it is the most accurate and the most
 robust of the five methods, outside it no method works. A real loop closure pairs
 this module with a global place recogniser, which is out of scope here.
+
+---
+
+## 9. Round 7: unstructured scenes (grass, foliage, trunks, poles)
+
+### 9.1 What the residual model can and cannot say
+
+The solver's geometric residual is a point-to-plane distance to a patch height
+image. In a park with grass, a hedge, a bush, a rubble pile or a stand of trees
+there *is* no plane at the 0.25 m scale: the returns are a 3D scatter with no
+usable normal, and every such point is dropped. The user-facing question is what
+to do about that, and the honest answer has two halves:
+
+* Some of that structure is **not** unstructured. A trunk or a pole seen from one
+  side is a thin strip whose *minimum-variance axis* is the radial direction - a
+  perfectly good constraint. A single scan ring crossing a ground voxel is a 1-D
+  scatter whose minimum-variance axis is the surface normal - again a valid
+  constraint. Both were being thrown away, because the planarity test requires a
+  *2-D* patch.
+* The rest (crowns, grass tufts, foliage) really is a blob. The only residual
+  available there is point-to-centroid, which is quantised to half a voxel and
+  therefore biased. Adding it is a decision about bias versus variance, not a
+  free win.
+
+### 9.2 What was implemented
+
+1. The voxel map now keeps the **PCA frame of every observed voxel** (eigenvalues
+   + axes), not just the plane normal of the planar ones (`Voxel::pca_eigenvalues`
+   / `pca_axes`).
+2. `SolverConfig::line_weight`: where no height image *and* no planar patch
+   exists, a 1-D voxel contributes `r = e0^T (p - c)` - a point-to-line residual
+   along the well-determined axis, with the same Jacobian form as the plane
+   fallback.
+3. `line_perp_weight`: optionally the second axis (`e1`) as well, and
+   `blob_weight`: all three axes of a blob voxel (GICP-style whitening without the
+   k-NN search).
+4. `structure_max_voxel`: the term is only used on the **finest** map. This is not
+   cosmetic - at a 2 m voxel a flat field is full of slivers that look 1-D.
+
+The last two knobs are off by default, and the reason is the measurements below.
+
+### 9.3 Measurements (3 seeds, 0.5 m / 5 deg prior, mean / max translation error)
+
+| config | park 1 | park 5 | grove 1 | grove 5 | openfield 1 | openfield 5 | corridor 1 | corridor 5 |
+|---|---|---|---|---|---|---|---|---|
+| off (default) | 3.49 | 2.28 | 1.24 | 1.17 | 81.9 (1/3) | 172.9 (0/3) | 66.1 (2/3) | 546.6 (1/3) |
+| `line_weight = 0.5` | 2.77 | 2.26 | 1.58 | **0.93** | **64.6** (1/3) | 215.7 (1/3) | 264.9 (0/3) | **209.9** (1/3) |
+| `line_weight = 1.0` | **2.39** | **1.86** | 1.65 | 1.00 | 97.0 (1/3) | 248.3 (0/3) | 152.5 (1/3) | 349.2 (0/3) |
+| `+ line_perp_weight = 0.1` | 2.86 | 2.13 | - | - | **475.0** (0/3) | **4788** (0/3) | 287.6 (0/3) | 76.3 (2/3) |
+| `blob_weight = 0.1` | - | - | - | - | identical to `line 0.5` | | | |
+
+**(mm; success count in brackets; `-` = not measured)**
+
+* The minimum-variance axis is a real gain on natural scenes: park 3.49 -> 2.39 mm
+  (single scan) and 2.28 -> 1.86 mm (submap), grove submap 1.17 -> 0.93 mm, and
+  the correspondence ratio rises from 0.33 to 0.43 (park) / 0.60 to 0.73 (grove
+  submap) because the points that used to be dropped now constrain something.
+* The **in-plane axis is harmful**, by a factor of 5 to 28: 173 mm -> 3.6-4.8 m
+  on the open field. The reason is geometric, not numerical: for a ground voxel
+  crossed by one scan ring, `e1` is *tangential* to the surface, so constraining
+  it forbids sliding along the ground. That is why the term is split into two
+  weights instead of using both axes.
+* `blob_weight` changes nothing at 0.1 (the blob voxels are mostly already
+  covered by the plane fallback), and larger values inherit the tangential
+  problem. Kept as a documented option, off.
+* In the **corridor** the same effect destroys the degeneracy handling: a 1-D
+  voxel at a floor/wall seam can have its "thin" axis along the corridor, i.e. it
+  claims to observe the one direction that is not observable. The extra
+  constraints then fight the null-space projection, and the single-scan success
+  rate goes 2/3 -> 0/3. This is the decisive argument for keeping the default at
+  0 even though it helps the natural scenes.
+
+### 9.4 What actually limits the degenerate scenes
+
+Corridor and open field are limited by *observability*, not by the residual
+model: along the corridor axis (and in yaw over a flat field) the data contains
+no information at any resolution, so any method that claims a millimetre there is
+reporting its prior, not a measurement. What BIEVR does about it - report
+`num_weak`, the weak direction, and freeze the update along it - is the correct
+behaviour, and it is why the error stays at the scale of the prior error (66-550
+mm) instead of diverging.
+
+Two further experiments in this round, both within noise at 3 seeds but recorded
+for completeness:
+
+| config | openfield 1 | openfield 5 | corridor 1 | corridor 5 |
+|---|---|---|---|---|
+| default (5 yaw steps, 2 hypotheses) | 81.9 (1/3) | 172.9 (0/3) | 66.1 (2/3) | 546.6 (1/3) |
+| 9 yaw steps | 81.9 (1/3) | 208.7 (0/3) | 90.2 (2/3) | 241.1 (1/3) |
+| 9 yaw steps, 3 hypotheses | 81.9 (1/3) | 195.7 (0/3) | **56.1 (3/3)** | 241.1 (1/3) |
+| no degeneracy projection | 559.2 (1/3) | **65.5 (2/3)** | 66.1 (2/3) | 546.6 (1/3) |
+
+The pattern (a wider search helps the corridor, hurting nothing else) is
+directionally right but not statistically established here; the projection
+experiment confirms that *removing* the freeze trades a 3x worse open-field
+single scan for a better open-field submap, which is the same bias/variance
+trade-off, not a free improvement.
+
+### 9.5 Honest conclusion
+
+For scenes with no planar features the module now *uses* the 1-D structure
+(opt-in, measured above), but the shipped default remains point-to-plane plus the
+planar fallback, because the tangential contamination is worse than the gain on
+exactly the scenes the feature was meant to help. What would actually move the
+needle:
+
+* per-point (k-NN) plane fitting in the map instead of per-voxel patches - the
+  same change that would close the single-scan accuracy gap to GICP;
+* fusing an odometry/IMU prior along the *weak* directions instead of freezing
+  them (the module exports what is needed for that);
+* a learned or semantic surface model for vegetation, which is out of scope here.

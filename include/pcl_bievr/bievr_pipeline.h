@@ -103,6 +103,19 @@ struct PipelineConfig {
   /// submap 5.4 -> 4.0 mm, multi-building submap 1.5 -> 0.9 mm, industrial
   /// single scan 2.1 -> 1.7 mm. 0 disables the term.
   double plane_fallback_weight = 0.5;
+  /// Weight of the *unstructured* (point-to-line / point-to-blob) fallback, used
+  /// where no planar patch exists at all - grass, foliage, trunks, poles, rubble.
+  /// This is the scene type a point-to-plane model cannot represent, and the
+  /// fallback is the only term that keeps those points in the problem: a 1-D
+  /// voxel (trunk/pole/scan ring) gives an exact point-to-line residual along the
+  /// two axes perpendicular to it, a blob voxel gives a (biased) point-to-centroid
+  /// one. 0 disables it.
+  double line_weight = 0.0;
+  /// Weight of the blob (point-to-centroid) part of the unstructured fallback.
+  /// Biased by half a voxel, off by default; see SolverConfig::blob_weight.
+  double blob_weight = 0.0;
+  /// Weight of the in-plane axis of a 1-D voxel (see SolverConfig::line_perp_weight).
+  double line_perp_weight = 0.0;
   /// Levels coarser than this are dropped (the finest level is always kept).
   /// 0 = derive it from the target extent: ratio * bbox diagonal. A 4 m voxel
   /// only makes sense if the scene is much larger than 4 m.

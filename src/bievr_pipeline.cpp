@@ -212,6 +212,12 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     cfg.weak_eigen_ratio = config.weak_degeneracy_ratio;
     cfg.max_source_points = config.max_source_points;
   cfg.plane_fallback_weight = config.plane_fallback_weight;
+    cfg.line_weight = config.line_weight;
+    cfg.blob_weight = config.blob_weight;
+    cfg.line_perp_weight = config.line_perp_weight;
+    // The unstructured (point-to-line) fallback is only meaningful on the finest
+    // map: a 1-2 m voxel in an open field is a sliver, not a line.
+    cfg.structure_max_voxel = level.voxel * 1.01;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
     cfg.min_correspondence_count = 0;

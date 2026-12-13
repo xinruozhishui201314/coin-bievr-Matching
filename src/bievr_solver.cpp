@@ -213,6 +213,60 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           }
         }
       }
+      // 1c) Unstructured fallback: no planar patch at all. A 1-D voxel still
+      //     carries an exact point-to-line constraint (trunk / pole / scan ring),
+      //     which is the only geometry a vegetation scene offers; a blob voxel
+      //     only supports a biased point-to-centroid residual (opt-in).
+      if ((config_.line_weight > 0.0 || config_.blob_weight > 0.0) && !maps_.empty() &&
+          (config_.structure_max_voxel <= 0.0 ||
+           maps_.front()->voxelSize() <= config_.structure_max_voxel)) {
+        const VoxelMap* fine_map = maps_.front();
+        const Voxel* cell = fine_map->voxelAt(p_W);
+        if (cell == nullptr) cell = fine_map->nearestObservedVoxel(p_W);
+        if (cell != nullptr && cell->observed &&
+            cell->num_points >= static_cast<size_t>(config_.structure_min_points)) {
+          const Vector3d d = p_W - cell->centroid();
+          const double edge = fine_map->voxelSize();
+          const double spread = std::sqrt(std::max(0.0, cell->pca_eigenvalues(1)));
+          const bool one_d = spread < config_.line_spread_ratio * edge;
+          const int axes = one_d ? (config_.line_perp_weight > 0.0 ? 2 : 1)
+                                 : (config_.blob_weight > 0.0 ? 3 : 0);
+          const double weight = one_d ? config_.line_weight : config_.blob_weight;
+          if (axes > 0 && weight > 0.0) {
+            const double scale = std::sqrt(weight);
+            bool used = false;
+            for (int k = 0; k < axes; ++k) {
+              const double axis_weight = (k == 1) ? config_.line_perp_weight : weight;
+              const double axis_scale = std::sqrt(std::max(0.0, axis_weight));
+              const Vector3d axis = cell->pca_axes.col(k);
+              const double r_axis = axis.dot(d);
+              const double r_scaled = axis_scale * r_axis;
+              if (config_.max_correspondence_distance > 0.0 &&
+                  std::abs(r_scaled) > config_.max_correspondence_distance) {
+                continue;
+              }
+              Row6d J_axis = Row6d::Zero();
+              if (jacobians) {
+                J_axis.head<3>() = -(axis.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+                J_axis.tail<3>() = axis.transpose() * R_T;
+                J_axis *= axis_scale;
+              }
+              cost += lossValue(r_scaled, delta_g);
+              if (jacobians) {
+                const double w = lossWeight(r_scaled, delta_g);
+                const Row6d wJ = w * J_axis;
+                H_local.noalias() += wJ.transpose() * J_axis;
+                b_local.noalias() += wJ.transpose() * r_scaled;
+              }
+              used = true;
+            }
+            if (used) {
+              ++effective;
+              continue;
+            }
+          }
+        }
+      }
       ++unmatched;
       continue;
     }

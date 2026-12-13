@@ -602,6 +602,50 @@ TEST(plane_fallback_uses_the_sparse_points) {
   CHECK_NEAR(on.plane_fallback_weight, 0.5, 1e-12);
 }
 
+TEST(line_voxels_carry_a_pca_frame) {
+  // A cloud of points on a vertical line (a pole) must give a 1-D voxel: the
+  // smallest two eigenvalues are ~0 and the third is large, with the matching
+  // axis along the pole. This is the structure the unstructured fallback uses.
+  bievr::Matrix3X pole(3, 60);
+  for (int i = 0; i < 60; ++i) {
+    pole.col(i) = Eigen::Vector3d(0.02 * (i % 3), 0.0, 0.02 * i);
+  }
+  bievr::VoxelMapConfig cfg;
+  cfg.voxel_size = 4.0;  // one voxel holds the whole pole
+  cfg.pixel_size = 0.4;
+  cfg.min_points_per_voxel = 4;
+  bievr::VoxelMap map(cfg);
+  map.integrate(pole, nullptr);
+  CHECK(map.numObservedVoxels() == 1);
+  const bievr::Voxel* voxel = map.voxelAt(Eigen::Vector3d(0.0, 0.0, 0.6));
+  CHECK(voxel != nullptr);
+  CHECK(voxel->observed);
+  CHECK(voxel->pca_eigenvalues(2) > 10.0 * std::max(1e-9, voxel->pca_eigenvalues(1)));
+  CHECK_NEAR(std::abs(voxel->pca_axes.col(2).z()), 1.0, 0.05);  // axis along the pole
+  CHECK(!voxel->planar);  // 1-D is not a plane, so the plane path ignores it
+}
+
+TEST(unstructured_fallback_is_opt_in_and_harmless_when_off) {
+  // The point-to-line fallback must be off by default and must not change the
+  // estimate on a well-conditioned scene when it is switched on (it is only
+  // reached where no planar patch exists, and it is restricted to the finest
+  // map). This is the guard that keeps the degenerate-scene work from
+  // perturbing the accuracy numbers of the structured scenes.
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::ScanPair pair = makePair(park, 1);
+  bievr::PipelineConfig off;
+  CHECK_NEAR(off.line_weight, 0.0, 1e-12);
+  CHECK_NEAR(off.blob_weight, 0.0, 1e-12);
+  bievr::PipelineConfig on;
+  on.line_weight = 1.0;
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+  CHECK(a.result.valid);
+  CHECK(b.result.valid);
+  CHECK_NEAR(a.error.translation, b.error.translation, 0.01);
+  CHECK(b.result.correspondence_ratio >= a.result.correspondence_ratio);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

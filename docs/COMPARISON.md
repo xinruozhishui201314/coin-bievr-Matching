@@ -172,6 +172,12 @@ dragged down by the 0/8 cold start, where GICP-1m and GICP-3m do converge.
   hypotheses, polish) against 0.27 s for GICP and 0.10 s for KISS-ICP on one
   thread. `search_initial_guess = false` and `max_source_points = 30000` bring it
   back to 1.2-2 s at the cost of 0.3-0.5 mm and the 20 deg yaw basin.
+* **Unstructured scenes** (grass, foliage, crowns) are matched by the plane model
+  plus the planar fallback; the point-to-line fallback that uses the 1-D structure
+  of trunks/poles is implemented and measured but **off by default**, because its
+  in-plane axis is tangential to the surface and cost 3.6-4.8 m on the open field
+  (`docs/REVIEW.md` §9). Corridor and open field remain observability-limited:
+  BIEVR reports the weak direction instead of inventing an answer.
 * **Yaw beyond +-12 deg** is not covered: a 30 deg sensor-yaw error still fails on
   park, street and industrial. Widening the sweep is linear in runtime.
 * Synthetic scenes with analytic ground truth, not KITTI/Newer College: it

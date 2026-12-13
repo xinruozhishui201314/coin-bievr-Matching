@@ -181,6 +181,8 @@ bool VoxelMap::updateNormal(Voxel& v) {
   if (solver.info() != Eigen::Success) return false;
   const Vector3d eigenvalues = solver.eigenvalues();
   const Vector3d normal = solver.eigenvectors().col(0);
+  v.pca_eigenvalues = eigenvalues;
+  v.pca_axes = solver.eigenvectors();
 
   // Planarity: the points must lie in a thin *two dimensional* patch.
   //   lambda0 << lambda1  : the patch is thin along the normal

@@ -62,6 +62,15 @@ struct Voxel {
   /// much photometric information the patch offers in each in-plane direction.
   Matrix2d intensity_structure = Matrix2d::Zero();
 
+  /// PCA of the points in the voxel: ascending eigenvalues and the matching
+  /// orthonormal axes (columns). Kept for *every* observed voxel, also the ones
+  /// that fail the planarity test, because a 1-D distribution (a tree trunk, a
+  /// pole, a scan line on a curved surface) is a perfectly good
+  /// point-to-*line* constraint - which is the only geometric information an
+  /// unstructured scene offers (see SolverConfig::line_weight).
+  Vector3d pca_eigenvalues = Vector3d::Zero();
+  Matrix3d pca_axes = Matrix3d::Identity();
+
   Vector3d sum = Vector3d::Zero();
   Matrix3d outer_sum = Matrix3d::Zero();
   size_t num_points = 0;
