@@ -278,6 +278,58 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       report.effective_points = out.last.effective_points;
       out.reports[static_cast<size_t>(l)] = report;
     }
+    // Polish: one more solve on the finest level with a tighter robust
+    // threshold. The pyramid's basin is already established, so a 5-10x tighter
+    // delta can only move the pose inside the correct minimum - which is where
+    // the last 1-2 mm live. The *reported* cost always stays on the pyramid's own
+    // threshold, because that is the quantity `better()` ranks hypotheses by;
+    // mixing thresholds in that comparison silently picks the wrong candidate.
+    if (config.polish_loss_delta > 0.0 && num_levels > 0) {
+      Level& fine = *levels[0];
+      if (fine.source.cols() > 0 && out.last.valid) {
+        SolverConfig polish_cfg = make_solver_config(fine, 0, config.polish_iterations);
+        polish_cfg.huber_delta = config.polish_loss_delta;
+        polish_cfg.huber_delta_intensity = config.polish_loss_delta;
+        std::vector<const VoxelMap*> cascade{&fine.map};
+        Solver polish(cascade, std::vector<const VoxelMap*>(), fine.source,
+                      use_intensity ? &fine.intensity : nullptr, polish_cfg);
+        const Isometry3d T_before = T;
+        const LevelReport before = out.reports[0];
+        const SolverResult base_result = out.last;
+        polish.align(T);
+        const SolverResult polished = polish.result();
+        bool accept = polished.valid;
+        double reported_cost = polished.final_cost;
+        if (config.polish_guard) {
+          Solver baseline(cascade, std::vector<const VoxelMap*>(), fine.source,
+                          use_intensity ? &fine.intensity : nullptr,
+                          make_solver_config(fine, 0, 1));
+          const double cost_before = baseline.evaluateCost(T_before);
+          const double cost_after = baseline.evaluateCost(T);
+          accept = accept && (cost_after <= cost_before + 1e-9);
+          reported_cost = accept ? cost_after : cost_before;
+        }
+        if (accept) {
+          out.last = polished;
+          out.last.final_cost = reported_cost;
+          LevelReport report = before;
+          report.loss_delta = config.polish_loss_delta;
+          report.iterations = before.iterations + polished.iterations;
+          report.converged = polished.converged;
+          report.valid = polished.valid;
+          report.initial_cost = polished.initial_cost;
+          report.final_cost = reported_cost;
+          report.correspondence_ratio = polished.correspondence_ratio;
+          report.effective_points = polished.effective_points;
+          out.reports[0] = report;
+        } else {
+          T = T_before;
+          out.last = base_result;
+          out.last.final_cost = reported_cost;
+          out.reports[0].final_cost = reported_cost;
+        }
+      }
+    }
     out.pose = T;
     return out;
   };

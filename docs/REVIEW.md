@@ -555,3 +555,128 @@ Measured effect, 5-scan targets, 2.0 m + 20 deg prior, 2 trials each:
 * Runtime is 14x GICP and 33x KISS-ICP per alignment.
 * Everything here is synthetic: identical clouds, analytic truth, no real
   multipath/dynamics/intensity-calibration artefacts.
+
+---
+
+## 8. Round 6: accuracy on well-conditioned scenes (multi-building vs GICP)
+
+Round 5 fixed the *basin*. Round 6 attacks the *accuracy floor* on the scenes where
+the basin was never the problem: a single-scan multi-building target with a 0.5 m
+prior was 2.0 mm against GICP's 0.7 mm. The mechanism turned out to be the robust
+threshold, but only when applied in the right place.
+
+### 8.1 The finding: `loss_delta` is the accuracy floor, not the basin
+
+`loss_delta` (the Geman-McClure scale) was 0.1 m, i.e. 5x the 2 cm range noise.
+Residuals of 2-3 cm - which is everything the fine level still has to say once the
+pose is good - were therefore down-weighted by ~8-10 %. Sweeping it over the whole
+pyramid indeed buys accuracy (multi-building single scan 2.0 -> 1.23 mm at 0.02,
+street single scan 4.13 -> 0.87 mm) and indeed **destroys the basin**:
+
+| loss_delta (whole pyramid) | park 0.5/5 | multi 0.5/5 | street 0.5/5 | multi 2.0 m + 20 deg |
+|---|---|---|---|---|
+| 0.10 (round 5) | 2.82 mm | 1.97 mm | 4.13 mm | 2/2 |
+| 0.03 | 2.35 | 1.66 | 0.93 | - |
+| 0.02 | 2.34 | 1.23 | 0.87 | **0/4** |
+| 0.01 | 2/4 (240 mm) | 1.60 | 1.57 | - |
+
+The reason is that the coarse levels also use `loss_delta * voxel/voxel_fine`
+(0.8 m at the 2 m level), and a tight threshold there rejects the very
+correspondences that widen the basin. 0.01 even loses *park* at a 0.5 m prior.
+
+### 8.2 The fix: a polish stage at the finest level only
+
+A second solve on the finest map, seeded by the converged pyramid pose, with
+`polish_loss_delta = 0.01` and its own iteration budget (`polish_iterations = 15`).
+The basin is already established by the pyramid, so the sharpened threshold can
+only move the pose inside the correct minimum. Robustness is untouched (all
+`2.0 m + 20 deg` cases stay 2/2), accuracy improves almost everywhere.
+
+The cost reported to the hypothesis selection always stays on the *pyramid's*
+threshold: mixing thresholds inside the "which candidate wins" comparison silently
+picks the wrong candidate (measured: multi-building single scan 3/4, 111 mm).
+
+An optional guard (accept the polished pose only if the pyramid-threshold cost on
+the finest level does not increase) was implemented and is **off by default**: it
+does prevent the park 5-scan regression below (4.33 -> 5.42 mm without it) but it
+also throws away most of the gain (multi-building submap 0.65 -> 1.34 mm) because
+the pyramid-threshold cost is a weak discriminator at millimetre scale - the same
+lesson as `search_accept_margin` in round 5.
+
+### 8.3 Two knobs that interact with the polish
+
+Both defaults changed, both were measured with the polish in place, 8 seeds,
+0.5 m / 5 deg prior:
+
+| knob | old | new | park 1 | park 5 | multi 1 | multi 5 | street 1 | street 5 | industrial 1 | industrial 5 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| whole config, round 5 | - | - | 2.82 | 4.33 | 1.97 | 1.64 | 4.13 | 1.87 | 1.32 | 1.58 |
+| `max_source_points` | 30 k | 60 k | 3.24 | 1.91 | 1.28 | 0.67 | 1.54 | 1.07 | 0.96 | 1.04 |
+| `smooth_radius` | 1 | 2 | +0.07 (3.24) | -0.05 (1.86) | -0.05 | -0.05 | -0.04 | -0.03 | -0.12 | -0.10 |
+
+(numbers are mm; the smooth_radius row is the delta against `smooth_radius = 1`
+with everything else identical, `max_source_points = 60 k`, `polish = 0.01`)
+
+`smooth_radius = 2` gives the fine level a 5x5 pixel (0.125 m) interpolant support
+instead of 3x3. On a *single* scan that raises the correspondence ratio and lowers
+the interpolant noise; on a dense ground-dominated scene it slightly blurs the
+surface. With the round-5 configuration (30 k, no polish) radius 2 was a net loss,
+with the round-6 one it is a net gain on 7 of 8 cells - these two knobs have to be
+tuned together, which is why the header comment says so.
+
+### 8.4 Where this leaves the comparison
+
+With the round-6 defaults, on a 0.5 m / 5 deg prior (8 seeds, mm):
+
+| scene | target | BIEVR round 5 | BIEVR round 6 | GICP (1 m gate) |
+|---|---|---|---|---|
+| park | 1 scan | 2.82 | 3.24 | 2.0 |
+| park | 5 scans | 4.33 | **1.91** | 1.6 |
+| multi-building | 1 scan | 1.97 | **1.28** | 0.7 |
+| multi-building | 5 scans | 1.64 | **0.67** | 0.8 |
+| street | 1 scan | 4.13 | **1.54** | 1.3 |
+| street | 5 scans | 1.87 | **1.07** | 1.0 |
+| industrial | 1 scan | 1.32 | **0.96** | 0.9 |
+| industrial | 5 scans | 1.58 | **1.04** | 1.5 |
+
+So: **multi-building is now faster *and* more accurate than GICP on the submap and
+within 0.6 mm on the single scan**, everywhere else it is within 0.1-0.2 mm of GICP
+except the single-scan park, where GICP is 1.2 mm ahead. The remaining GICP
+advantage is structural (a per-point covariance against one correspondence per
+0.25 m patch) and is *not* closed by tuning; closing it would need a per-point
+plane fit in the map, i.e. a different map representation.
+
+### 8.5 A dense-vegetation park (`makeGroveScene`)
+
+The user's target scenario is a park with many trees and grass. `makeParkScene`
+has trees, benches and 71 % ground; `makeGroveScene` adds ~55 more trees and 260
+grass tufts / shrubs (6-36 cm tall, high albedo spread, no usable normal). This is
+the preset where a plane-based matcher *should* be weak and where an odometry
+filter's implicit "static, planar, well sampled" prior is simply false. Measured:
+grove single scan 1.96 mm and submap 1.27 mm from a 0.5 m prior, 1.61 / 1.31 mm
+from 1.0 m / 10 deg, i.e. vegetation clutter costs almost nothing (the robust loss
+and the patch fit absorb it). From an identity guess nothing works - see 8.6.
+
+### 8.6 A benchmark bug: "no prior" was the exact pose
+
+While extending the comparison to the grove scene, the third initial guess turned
+out to be `offset = 0`, which the dump code reads as "no perturbation", i.e. the
+**ground-truth pose**. Every "no prior" row of rounds 4-5 was therefore a perfect
+prior for BIEVR, GICP and point-to-plane ICP, while KISS-ICP - which ignores the
+initial guess - really was cold. The rows are now generated from an identity guess
+and the round-5 cold-start claim (45/48 at 19 mm) is retracted.
+
+Corrected, 56 cases (7 scenes x {1,5} scans x 4 seeds x 3 guesses = 168
+alignments):
+
+| initial guess | BIEVR | GICP 1 m | GICP 3 m | ICP | KISS-ICP |
+|---|---|---|---|---|---|
+| 0.5 m / 5 deg | 44/56 (63 mm) | 43/56 (115 mm) | 32/56 (454 mm) | 46/56 (117 mm) | - |
+| 1.0 m / 10 deg | 45/56 (147 mm) | 36/56 (312 mm) | 33/56 (435 mm) | 35/56 (321 mm) | - |
+| identity | 4/56 (4790 mm) | 9/56 (4399 mm) | 16/56 (3048 mm) | 0/56 (4971 mm) | 0/56 (5174 mm) |
+| **total** | **93/168** | 88/168 | 81/168 | 81/168 | 0/56 |
+
+So the honest statement is: BIEVR's basin is ~1-2 m / 20 deg inside its own
+pipeline, not "global"; inside that basin it is the most accurate and the most
+robust of the five methods, outside it no method works. A real loop closure pairs
+this module with a global place recogniser, which is out of scope here.

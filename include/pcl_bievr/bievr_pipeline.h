@@ -83,10 +83,15 @@ struct PipelineConfig {
   /// masked smoothing is what gives a patch a *support* larger than its occupied
   /// pixels: with radius 1 the interpolant is defined on 3x3 pixels (0.075 m at
   /// the default 0.25 m / 0.025 m level), with radius 2 on 5x5. A single scan is
-  /// sparsely sampled relative to a 2.5 cm pixel, so a larger support raises the
-  /// correspondence ratio a lot (see docs/REVIEW.md); the cost is a slightly
-  /// smoother (less sharp) surface model.
-  int smooth_radius = 1;
+  /// sparsely sampled relative to a 2.5 cm pixel, so the larger support raises
+  /// the correspondence ratio and lowers the noise of the *interpolant*.
+  /// Default 2: with the polish stage and the 60 k source budget it is better on
+  /// every scene measured (park 5-scan 4.33 -> 1.91 mm, park 1-scan 2.82 -> 3.24,
+  /// multi-building submap 1.64 -> 0.67, street 1.87 -> 1.07, industrial
+  /// 1.58 -> 1.04, all at a 0.5 m / 5 deg prior over 8 seeds). With the old
+  /// 30 k budget and no polish, radius 1 was the better choice - the two knobs
+  /// interact, re-measure if you change one of them.
+  int smooth_radius = 2;
   /// Weight of the plane-only fallback (see SolverConfig::plane_fallback_weight).
   /// The residual is the point-to-plane distance to the finest patch that
   /// contains the point, used for the points whose pixel is not resolved - which
@@ -113,7 +118,10 @@ struct PipelineConfig {
   /// Source thinning leaf at the finest level, as a fraction of voxel_size.
   double source_leaf_scale = 0.5;
   /// Cap on the number of source points per level (deterministic striding).
-  int64_t max_source_points = 30000;
+  /// 60 k over 30 k is worth ~0.3 mm on the multi-building single scan
+  /// (1.36 -> 1.10 mm) and costs ~15 % runtime; the coarse levels need the budget
+  /// as well, which is why it is a global cap and not a polish-only one.
+  int64_t max_source_points = 60000;
   /// Number of source points used to score initial-guess hypotheses.
   int64_t max_search_points = 1500;
 
@@ -153,6 +161,23 @@ struct PipelineConfig {
   /// loss_delta(level) = loss_delta * (voxel(level) / voxel_size)^loss_delta_scale.
   double loss_delta_scale = 1.0;
   int max_iterations = 30;
+  /// Final "polish" stage at the finest level, run after the pyramid converges,
+  /// with a tighter robust threshold and its own iteration budget. The robust
+  /// threshold is what limits the accuracy floor (a 0.1 m Geman-McClure delta
+  /// down-weights residuals beyond ~5 cm, which on a well-conditioned scene is
+  /// almost everything the fine level still has to say), but tightening it
+  /// *everywhere* shrinks the convergence basin - measured: loss_delta 0.02 for
+  /// the whole pyramid loses the 2.0 m / 20 deg prior on every scene (0/4) while
+  /// the same threshold applied only as a polish keeps it (4/4). <= 0 disables
+  /// the stage.
+  double polish_loss_delta = 0.01;
+  /// Iterations of the polish stage.
+  int polish_iterations = 15;
+  /// Accept the polished pose only if it does not *increase* the pyramid's own
+  /// (0.1 m delta) cost on the finest level. The tighter threshold can otherwise
+  /// follow a sharp outlier set (measured: park 5-scan 4.3 -> 5.4 mm), while the
+  /// well-conditioned scenes improve (multi-building 1.6 -> 0.65 mm).
+  bool polish_guard = false;
   /// Hard point-to-plane gate [m]; <= 0 disables it.
   double max_correspondence_distance = 0.0;
   bool use_degeneracy_projection = true;

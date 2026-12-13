@@ -453,6 +453,58 @@ Scene makeParkScene(unsigned seed, double size) {
   return scene;
 }
 
+Scene makeGroveScene(unsigned seed, double size) {
+  // A park with *dense* vegetation: many more trunks/crowns than makeParkScene,
+  // plus a layer of grass tufts and shrubs. Grass is the honest stress test for
+  // a plane-based matcher and for odometry-style methods at the same time: it is
+  // a few centimetres tall, has no usable normal, is partially transparent to a
+  // LiDAR beam and moves with the wind, so the point clouds contain a large
+  // fraction of points that *cannot* be registered. The scene keeps the same
+  // >=3 m open aisle around both sensor origins as the other presets (geometry
+  // within ~1.5 patch voxels of the sensor blinds the scan).
+  Scene scene = makeParkScene(seed, size);
+  std::mt19937 rng(seed * 7919u + 13u);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  const double half = size * 0.5;
+  const auto in_aisle = [&](double x, double y) {
+    // Keep a 3 m corridor around the two sensor positions (0,0) and (5,1).
+    const double d0 = std::hypot(x, y);
+    const double d1 = std::hypot(x - 5.0, y - 1.0);
+    return d0 < 3.0 || d1 < 3.0;
+  };
+
+  // Dense tree ring: trunk + 2-3 crown blobs, 2.5-7 m tall.
+  for (int i = 0; i < 55; ++i) {
+    const double x = (uni(rng) - 0.5) * 2.0 * half * 0.92;
+    const double y = (uni(rng) - 0.5) * 2.0 * half * 0.92;
+    if (in_aisle(x, y)) continue;
+    const double h = 2.5 + 4.5 * uni(rng);
+    const double r = 0.10 + 0.10 * uni(rng);
+    scene.addCylinder(Eigen::Vector3d(x, y, 0.0), r, h * 0.6, 0.25, 0.12);
+    const int blobs = 2 + static_cast<int>(uni(rng) * 2);
+    for (int b = 0; b < blobs; ++b) {
+      const Eigen::Vector3d c(x + (uni(rng) - 0.5) * 1.6, y + (uni(rng) - 0.5) * 1.6,
+                              h * 0.55 + uni(rng) * h * 0.5);
+      const double rr = 0.6 + 0.8 * uni(rng);
+      scene.addEllipsoid(c, Eigen::Vector3d(rr, rr, rr * 0.75), 0.40, 0.55, 0.10);
+    }
+  }
+
+  // Grass tufts and shrubs: low, wide, high-albedo-variation clutter. Individually
+  // they are below the patch resolution; collectively they are a large fraction
+  // of the returns and a strong test of the robust loss.
+  for (int i = 0; i < 260; ++i) {
+    const double x = (uni(rng) - 0.5) * 2.0 * half * 0.95;
+    const double y = (uni(rng) - 0.5) * 2.0 * half * 0.95;
+    if (in_aisle(x, y)) continue;
+    const double h = 0.06 + 0.30 * uni(rng);
+    const double r = 0.15 + 0.25 * uni(rng);
+    scene.addEllipsoid(Eigen::Vector3d(x, y, h * 0.5), Eigen::Vector3d(r, r, h), 0.30 + 0.3 * uni(rng),
+                       0.9, 0.05);
+  }
+  return scene;
+}
+
 Scene makeBuildingScene(unsigned seed, double size) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<double> uni(0.0, 1.0);

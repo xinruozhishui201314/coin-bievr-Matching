@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -38,9 +39,13 @@ struct Init {
   double yaw_deg;
 };
 
+// A negative offset means "identity" - a true cold start. It used to be encoded
+// as offset 0, which silently produced the *exact* pose as the initial guess:
+// every "no prior" row of the previous comparison was in fact a perfect prior
+// for BIEVR/GICP/ICP while KISS-ICP (which ignores the guess) really was cold.
 const Init kInits[] = {{"prior_0.5m_5deg", 0.5, 5.0},
                        {"prior_1.0m_10deg", 1.0, 10.0},
-                       {"no_prior", 0.0, 0.0}};
+                       {"no_prior", -1.0, 0.0}};
 
 void writeVec(std::ofstream& out, const std::vector<double>& v) {
   out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(double)));
@@ -71,12 +76,34 @@ int main(int argc, char** argv) {
   scenes.push_back({"multibuilding", scene::makeMultiBuildingScene(4, 26.0)});
   scenes.push_back({"corridor", scene::makeCorridorScene(5)});
   scenes.push_back({"industrial", scene::makeIndustrialScene(6, 45.0)});
+  scenes.push_back({"grove", scene::makeGroveScene(7, 40.0)});
   scenes.push_back({"openfield", scene::makeDegenerateFieldScene(3)});
 
   const int trials = 4;
-  int index = 0;
+  // Optional scene filter (`DUMP_SCENES=park,grove`), for splitting a long dump
+  // across machines/cores. The numeric prefix of every case file is derived from
+  // the scene's position in the full list, so a filtered run produces exactly the
+  // same file names as an unfiltered one.
+  const char* only = std::getenv("DUMP_SCENES");
+  const auto wanted = [&](const char* id) {
+    if (only == nullptr) return true;
+    const std::string all(only);
+    const std::string key(id);
+    size_t pos = 0;
+    while ((pos = all.find(key, pos)) != std::string::npos) {
+      const bool left = (pos == 0) || (all[pos - 1] == ',');
+      const bool right = (pos + key.size() == all.size()) || (all[pos + key.size()] == ',');
+      if (left && right) return true;
+      pos += key.size();
+    }
+    return false;
+  };
+  int scene_position = -1;
   for (const SceneEntry& entry : scenes) {
+    ++scene_position;
+    if (!wanted(entry.id)) continue;
     for (int scans : {1, 5}) {
+      const int index_base = scene_position * 8 + (scans == 1 ? 0 : 4);
       for (int t = 0; t < trials; ++t) {
         scene::ScanParams params;
         params.rings = 128;
@@ -106,7 +133,9 @@ int main(int argc, char** argv) {
         std::vector<Eigen::Isometry3d> inits;
         for (const Init& init : kInits) {
           Eigen::Isometry3d guess = pair.T_target_source;
-          if (init.offset_m > 0.0) {
+          if (init.offset_m < 0.0) {
+            guess = Eigen::Isometry3d::Identity();  // no prior at all
+          } else if (init.offset_m > 0.0) {
             const double angle = 0.7 + 0.4 * t;
             guess.translation() += Eigen::Vector3d(init.offset_m * std::cos(angle),
                                                   init.offset_m * std::sin(angle), 0.1 * init.offset_m);
@@ -120,7 +149,7 @@ int main(int argc, char** argv) {
         }
 
         char name[128];
-        std::snprintf(name, sizeof(name), "%02d_%s_%dscan_t%d", index, entry.id, scans, t);
+        std::snprintf(name, sizeof(name), "%02d_%s_%dscan_t%d", index_base + t, entry.id, scans, t);
         const std::string path = out_dir + "/" + name + ".bin";
         std::ofstream out(path, std::ios::binary);
         const int32_t nT = static_cast<int32_t>(target.cols());
@@ -173,7 +202,6 @@ int main(int argc, char** argv) {
 
         std::printf("%-28s target %6d  source %6d  te[0.5m]=%7.1f mm\n", name, nT, nM, te[0] * 1000.0);
         std::fflush(stdout);
-        ++index;
       }
     }
   }

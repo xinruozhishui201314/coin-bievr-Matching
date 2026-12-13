@@ -111,6 +111,13 @@ class Scene {
 /// of grass, i.e. the case where pure geometry starts to struggle.
 Scene makeParkScene(unsigned seed = 1, double size = 40.0);
 
+/// Dense-vegetation park: the `makeParkScene` layout plus ~55 extra trees and 260
+/// grass tufts / shrubs. Grass returns have no usable normal and a large albedo
+/// spread, so this is the hardest preset for any plane-based matcher - and it is
+/// where an odometry filter's implicit "everything is static and planar" prior
+/// falls apart.
+Scene makeGroveScene(unsigned seed = 7, double size = 40.0);
+
 /// Urban / building heavy: facades with windows, road, sidewalks, cars, poles.
 Scene makeBuildingScene(unsigned seed = 2, double size = 50.0);
 
