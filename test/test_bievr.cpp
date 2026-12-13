@@ -19,6 +19,7 @@
 
 #include "pcl_bievr/bievr_api.h"
 #include "pcl_bievr/bievr_common.h"
+#include "pcl_bievr/bievr_cylinder.h"
 #include "pcl_bievr/bievr_pipeline.h"
 #include "pcl_bievr/bievr_sampling.h"
 #include "pcl_bievr/bievr_solver.h"
@@ -644,6 +645,201 @@ TEST(unstructured_fallback_is_opt_in_and_harmless_when_off) {
   CHECK(b.result.valid);
   CHECK_NEAR(a.error.translation, b.error.translation, 0.01);
   CHECK(b.result.correspondence_ratio >= a.result.correspondence_ratio);
+}
+
+
+// ---------------------------------------------------------------------------
+// Cylinders (round 8)
+// ---------------------------------------------------------------------------
+/// Points of a vertical tube (radius `radius` at (cx, cy)) seen from (0, 0), over
+/// the visible arc [-half, +half] around the viewing direction, with the same
+/// range noise model as the renderer: the *range* is perturbed, so the radial
+/// error is largest at normal incidence. Plus an optional ground plane, which is
+/// what the footprint/fit gates have to reject.
+bievr::Matrix3X syntheticPole(double cx, double cy, double radius, double z0, double z1,
+                             double half_arc_deg, int rings, int azimuths,
+                             double range_noise, unsigned seed, bool with_ground) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> gauss(0.0, 1.0);
+  std::vector<bievr::Vector3d> pts;
+  const double half = half_arc_deg * M_PI / 180.0;
+  for (int r = 0; r < rings; ++r) {
+    const double z = z0 + (z1 - z0) * (rings > 1 ? double(r) / (rings - 1) : 0.5);
+    for (int a = 0; a < azimuths; ++a) {
+      const double ang = -half + 2.0 * half * (azimuths > 1 ? double(a) / (azimuths - 1) : 0.5);
+      // Parametrise by the angle seen from the sensor: the visible arc of the
+      // tube spans +-half around the near side.
+      const double theta = ang;
+      const double x = cx + radius * std::cos(theta);
+      const double y = cy + radius * std::sin(theta);
+      bievr::Vector3d p(x, y, z);
+      // Perturb the range along the ray from the sensor origin.
+      const bievr::Vector3d ray = p.normalized();
+      p += ray * (range_noise * gauss(rng));
+      pts.push_back(p);
+    }
+  }
+  if (with_ground) {
+    std::uniform_real_distribution<double> u(-25.0, 25.0);
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) {
+      bievr::Vector3d p(u(rng), u(rng), 0.0);
+      p.z() += range_noise * gauss(rng) * 0.7;
+      pts.push_back(p);
+    }
+  }
+  bievr::Matrix3X out(3, static_cast<Eigen::Index>(pts.size()));
+  for (size_t i = 0; i < pts.size(); ++i) out.col(static_cast<Eigen::Index>(i)) = pts[i];
+  return out;
+}
+
+TEST(cylinder_extraction_recovers_a_synthetic_pole) {
+  // A 200 deg arc of a 12 cm tube (a tree trunk / lamp post seen from one side)
+  // plus a 50 x 50 m ground plane. The extractor must return exactly one model,
+  // with the radius, the axis and the observed span; the ground must not produce
+  // a model (a flat plane has no arc: the circle fit gives a huge radius).
+  const bievr::Matrix3X cloud =
+      syntheticPole(3.0, -2.0, 0.12, 0.0, 3.0, 100.0, 200, 400, 0.02, 11, true);
+  const std::vector<bievr::Cylinder> cylinders =
+      bievr::extractCylinders(cloud, bievr::CylinderConfig());
+  CHECK(cylinders.size() == 1);
+  if (cylinders.size() == 1) {
+    const bievr::Cylinder& c = cylinders[0];
+    CHECK_NEAR(c.radius, 0.12, 0.010);
+    CHECK_NEAR(std::hypot(c.center.x() - 3.0, c.center.y() + 2.0), 0.0, 0.020);
+    CHECK_NEAR(std::abs(c.axis.z()), 1.0, 0.02);
+    CHECK_NEAR(c.t_max - c.t_min, 3.0, 0.30);
+    CHECK(c.num_points >= 1000);
+    CHECK_NEAR(c.rms, 0.02, 0.015);
+    CHECK(c.coverage_deg >= 150.0);
+  }
+}
+
+TEST(cylinder_extraction_rejects_walls_and_poles_that_are_too_thick) {
+  // Two flat walls and the ground: no arc anywhere, so nothing may pass. This is
+  // the false-positive guard - a wall column has a stable (x, y) footprint just
+  // like a pole, and only the circle fit can tell them apart.
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<double> u(-15.0, 15.0), uz(0.0, 4.0);
+  std::vector<bievr::Vector3d> pts;
+  for (int i = 0; i < 30000; ++i) {
+    const double y = u(rng), z = uz(rng);
+    pts.emplace_back(8.0, y, z);   // wall at x = 8
+    pts.emplace_back(-8.0, y, z);  // wall at x = -8
+    pts.emplace_back(u(rng), 9.0, z);
+  }
+  for (int i = 0; i < 20000; ++i) pts.emplace_back(u(rng), u(rng), 0.0);
+  bievr::Matrix3X cloud(3, static_cast<Eigen::Index>(pts.size()));
+  for (size_t i = 0; i < pts.size(); ++i) cloud.col(static_cast<Eigen::Index>(i)) = pts[i];
+  CHECK(bievr::extractCylinders(cloud, bievr::CylinderConfig()).empty());
+
+  // A 3 m radius tank is a cylinder, but its surface is *locally* a wall and its
+  // curvature is not resolvable from a partial arc at scan density: it must be
+  // rejected by the radius gate rather than modelled.
+  const bievr::Matrix3X tank =
+      syntheticPole(-6.0, 4.0, 3.0, 0.0, 6.0, 90.0, 200, 400, 0.02, 5, false);
+  CHECK(bievr::extractCylinders(tank, bievr::CylinderConfig()).empty());
+}
+
+TEST(cylinder_duplicates_are_merged_into_one_model) {
+  // The same pole observed from two viewpoints (two arcs, overlapping axial
+  // ranges) must produce one model, not two slightly different ones: a
+  // duplicated constraint would double its weight in the normal equations.
+  bievr::Matrix3X a = syntheticPole(2.0, 2.0, 0.15, 0.0, 3.0, 90.0, 100, 200, 0.02, 7, false);
+  bievr::Matrix3X b = syntheticPole(2.0, 2.0, 0.15, 0.5, 3.5, 90.0, 100, 200, 0.02, 8, false);
+  bievr::Matrix3X both(3, a.cols() + b.cols());
+  both.leftCols(a.cols()) = a;
+  both.rightCols(b.cols()) = b;
+  const std::vector<bievr::Cylinder> cylinders =
+      bievr::extractCylinders(both, bievr::CylinderConfig());
+  CHECK(cylinders.size() == 1);
+  if (cylinders.size() == 1) {
+    CHECK_NEAR(cylinders[0].radius, 0.15, 0.010);
+    CHECK_NEAR(std::hypot(cylinders[0].center.x() - 2.0, cylinders[0].center.y() - 2.0), 0.0,
+               0.020);
+  }
+}
+
+TEST(cylinder_registration_rescues_a_pole_field) {
+  // Poles are the only non-ground geometry: no facade, no corner. The yaw and the
+  // in-plane translation are then observable *only* through the pole surfaces, so
+  // this is the scene where a cylinder residual has to pay for itself. A single
+  // pole strip gives a patch whose plane is offset by ~radius, which is exactly
+  // the bias the cylinder model removes.
+  scene::Scene field;
+  field.addGround(0.0, 0.32, 0.2, 1.0);
+  int k = 0;
+  for (int i = -2; i <= 2; ++i) {
+    for (int j = -1; j <= 1; ++j) {
+      field.addCylinder(Eigen::Vector3d(4.0 * i + 1.5 * (j % 2), 6.0 * j, 0.0), 0.12, 3.0,
+                        0.5 + 0.1 * (k++ % 3), 0.05);
+    }
+  }
+  const scene::ScanPair pair = makePair(field, 5, 21);
+  // A 0.5 m / 5 deg prior, as in the benchmarks.
+  Eigen::Isometry3d init = pair.T_target_source;
+  init.translation() += Eigen::Vector3d(0.4, -0.3, 0.05);
+  init.linear() = init.linear() * Eigen::AngleAxisd(5.0 * M_PI / 180.0,
+                                                   Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+  // (a) Solver term only: the initial-guess sweep is off, so the difference is
+  //     the residual model. Measured on this pair: 434.7 mm / 4.11 deg without
+  //     the term, 5.5 mm / 0.009 deg with it - a 80x / 450x improvement, because
+  //     the yaw of a ground plane is unobservable and the pole surfaces are the
+  //     only thing that can see it. The 10x threshold is far inside that.
+  bievr::PipelineConfig off;
+  off.use_cylinders = false;
+  off.search_initial_guess = false;
+  bievr::PipelineConfig on;
+  on.search_initial_guess = false;
+  const RunOutcome a = runOn(pair, off, init);
+  const RunOutcome b = runOn(pair, on, init);
+  CHECK(a.result.valid);
+  CHECK(b.result.valid);
+  CHECK(b.result.num_cylinders >= 5);
+  CHECK(b.result.cylinder_points > 100);
+  CHECK(a.result.num_cylinders == 0);
+  CHECK(b.error.translation < 0.1 * a.error.translation);
+  CHECK(b.error.rotation_deg < 0.1 * a.error.rotation_deg);
+
+  // (b) With the default yaw sweep enabled, the sweep already recovers most of
+  //     that yaw on its own (measured: 14.05 mm / 0.082 deg off vs 5.46 mm /
+  //     0.009 deg on), so the margin is smaller but still unambiguous: the
+  //     cylinders give the *fine* estimate, not just the basin.
+  bievr::PipelineConfig off_search;
+  off_search.use_cylinders = false;
+  const bievr::PipelineConfig on_search;
+  const RunOutcome c = runOn(pair, off_search, init);
+  const RunOutcome d = runOn(pair, on_search, init);
+  CHECK(c.result.valid);
+  CHECK(d.result.valid);
+  CHECK(d.error.translation < 0.6 * c.error.translation);
+  CHECK(d.error.rotation_deg < 0.3 * c.error.rotation_deg);
+}
+
+TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
+  // The solver-side default must stay off (the pipeline turns it on and supplies
+  // the models), and a scene without poles must be bit-identical with the term
+  // enabled and disabled - i.e. the feature cannot perturb the accuracy of a
+  // scene it has nothing to say about.
+  bievr::SolverConfig solver_config;
+  CHECK_NEAR(solver_config.cylinder_weight, 0.0, 1e-12);
+  const bievr::PipelineConfig defaults;
+  CHECK(defaults.use_cylinders);
+  CHECK(defaults.cylinder_weight > 0.0);
+  CHECK(defaults.cylinder_weight <= 0.5);
+
+  const scene::Scene corridor = scene::makeCorridorScene(4);
+  const scene::ScanPair pair = makePair(corridor, 5, 5);
+  bievr::PipelineConfig off;
+  off.use_cylinders = false;
+  const bievr::PipelineConfig on;
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+  CHECK(a.result.num_cylinders == 0);
+  CHECK(b.result.num_cylinders == 0);
+  CHECK_NEAR(a.error.translation, b.error.translation, 1e-9);
+  CHECK_NEAR(a.error.rotation_deg, b.error.rotation_deg, 1e-9);
 }
 
 }  // namespace

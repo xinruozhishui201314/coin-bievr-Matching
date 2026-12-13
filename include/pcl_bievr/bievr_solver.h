@@ -28,6 +28,9 @@
 #include <vector>
 
 #include "pcl_bievr/bievr_common.h"
+#include <unordered_map>
+
+#include "pcl_bievr/bievr_cylinder.h"
 #include "pcl_bievr/bievr_voxel_map.h"
 
 namespace bievr {
@@ -100,6 +103,24 @@ struct SolverConfig {
   /// sliding along the ground - which is what turned the open field into a 3.6 m
   /// error. Kept separate and 0 by default: only the well-determined axis is used.
   double line_perp_weight = 0.0;
+  /// Weight of the **point-to-cylinder** residual (see bievr_cylinder.h). A source
+  /// point that lies on the surface of a validated cylinder (pole, trunk, pipe)
+  /// uses `||(I - a a^T)(p - c)|| - r` instead of the patch residual, because the
+  /// patch plane of a pole strip is offset from the real axis by ~the radius,
+  /// while the cylinder axis is estimated from the whole pole. The residual
+  /// constrains the two translations perpendicular to the axis, i.e. exactly the
+  /// information the plane model cannot see. 0 disables the term (the solver's
+  /// default: the pipeline enables it and injects the models via setCylinders, so
+  /// a bare Solver behaves exactly as before). A weight below 1 (the pipeline uses
+  /// 0.5) compensates for the ~5 % radius shrink that the extraction inherits from
+  /// observing a pole from one side with range noise.
+  double cylinder_weight = 0.0;
+  /// |radial distance - radius| gate of the cylinder residual [m].
+  double cylinder_gate = 0.15;
+  /// Give the cylinder residual priority over the patch correspondence (a pole
+  /// strip is *planar*, so without priority the biased patch would win), instead
+  /// of using it only where no patch exists.
+  bool cylinder_first = true;
   /// Minimum number of target points a voxel needs before its PCA is trusted for
   /// the unstructured fallback (the map's own `min_points_per_voxel`).
   int structure_min_points = 4;
@@ -203,6 +224,11 @@ class Solver {
          const std::vector<const VoxelMap*>& intensity_maps, const Matrix3X& source,
          const std::vector<double>* source_intensities, const SolverConfig& config);
 
+  /// Cylinders of the target (see bievr_cylinder.h). The pointer must stay valid
+  /// for the lifetime of the solver; a null pointer or an empty list disables the
+  /// point-to-cylinder residual.
+  void setCylinders(const std::vector<Cylinder>* cylinders);
+
   /// Runs the optimisation. `T` is the initial guess on input and the estimate on
   /// output. Returns result().valid.
   bool align(Isometry3d& T);
@@ -239,6 +265,19 @@ class Solver {
   void analyzeDegeneracy(const Matrix6d& H);
 
   const std::vector<const VoxelMap*> maps_;  ///< finest -> coarsest
+  const std::vector<Cylinder>* cylinders_ = nullptr;
+  /// Spatial hash of the cylinders (cell -> cylinder indices), built by
+  /// setCylinders. Iterating a 40-pole list per source point per iteration was
+  /// ~20 % of the runtime; the hash makes it negligible.
+  struct CylinderCell {
+    int64_t x = 0, y = 0, z = 0;
+    bool operator==(const CylinderCell& o) const { return x == o.x && y == o.y && z == o.z; }
+  };
+  struct CylinderCellHash {
+    size_t operator()(const CylinderCell& c) const;
+  };
+  std::unordered_map<CylinderCell, std::vector<int>, CylinderCellHash> cylinder_grid_;
+  double cylinder_cell_ = 0.5;
   /// Optional coarser maps used *only* for the photometric residual. The
   /// geometric residual needs the finest patch (a coarse height image is a
   /// biased surrogate of the surface), but the photometric residual needs a

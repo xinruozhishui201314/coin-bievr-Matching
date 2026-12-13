@@ -15,6 +15,44 @@
 
 namespace bievr {
 
+size_t Solver::CylinderCellHash::operator()(const CylinderCell& c) const {
+  uint64_t h = static_cast<uint64_t>(c.x) * 0x9E3779B97F4A7C15ull;
+  h ^= static_cast<uint64_t>(c.y) * 0xC2B2AE3D27D4EB4Full + (h >> 31);
+  h ^= static_cast<uint64_t>(c.z) * 0x165667B19E3779F9ull + (h >> 29);
+  return static_cast<size_t>(h ^ (h >> 32));
+}
+
+void Solver::setCylinders(const std::vector<Cylinder>* cylinders) {
+  cylinders_ = cylinders;
+  cylinder_grid_.clear();
+  if (cylinders_ == nullptr || cylinders_->empty()) return;
+  // One grid cell per ~2 gates: a point within the gate of a surface is always
+  // inside the cell that holds it, because every cylinder is inserted into all
+  // cells its padded bounding box overlaps.
+  cylinder_cell_ = std::max(0.4, 2.0 * config_.cylinder_gate);
+  for (size_t i = 0; i < cylinders_->size(); ++i) {
+    const Cylinder& c = (*cylinders_)[i];
+    const Vector3d a = c.center + c.t_min * c.axis;
+    const Vector3d b = c.center + c.t_max * c.axis;
+    const double pad = c.radius + config_.cylinder_gate + 1e-3;
+    const Vector3d lo = a.cwiseMin(b) - Vector3d::Constant(pad);
+    const Vector3d hi = a.cwiseMax(b) + Vector3d::Constant(pad);
+    const int64_t x0 = static_cast<int64_t>(std::floor(lo.x() / cylinder_cell_));
+    const int64_t x1 = static_cast<int64_t>(std::floor(hi.x() / cylinder_cell_));
+    const int64_t y0 = static_cast<int64_t>(std::floor(lo.y() / cylinder_cell_));
+    const int64_t y1 = static_cast<int64_t>(std::floor(hi.y() / cylinder_cell_));
+    const int64_t z0 = static_cast<int64_t>(std::floor(lo.z() / cylinder_cell_));
+    const int64_t z1 = static_cast<int64_t>(std::floor(hi.z() / cylinder_cell_));
+    for (int64_t x = x0; x <= x1; ++x) {
+      for (int64_t y = y0; y <= y1; ++y) {
+        for (int64_t z = z0; z <= z1; ++z) {
+          cylinder_grid_[CylinderCell{x, y, z}].push_back(static_cast<int>(i));
+        }
+      }
+    }
+  }
+}
+
 namespace {
 using Matrix36 = Eigen::Matrix<double, 3, 6>;
 }  // namespace
@@ -121,6 +159,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   const double delta_i = config_.huber_delta_intensity;
   const double w_int = config_.intensity_weight;
   const bool use_int = use_intensity_;
+  const bool use_cylinders_ = config_.cylinder_weight > 0.0 && cylinders_ != nullptr &&
+                              !cylinders_->empty();
 
   double cost = 0.0;
   int effective = 0;
@@ -129,6 +169,37 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
 
   Matrix6d H_local = Matrix6d::Zero();
   Vector6d b_local = Vector6d::Zero();
+
+  // Nearest validated cylinder whose surface the point is on (within the gate and
+  // inside the observed axial span). Returns the *surface* residual,
+  // ||perp|| - radius, and the cylinder itself.
+  const auto cylinderResidual = [&](const Vector3d& p, const Cylinder** out_cylinder,
+                                    double* out_residual) {
+    const Cylinder* best = nullptr;
+    double best_distance = std::numeric_limits<double>::infinity();
+    double best_residual = 0.0;
+    const auto it = cylinder_grid_.find(CylinderCell{
+        static_cast<int64_t>(std::floor(p.x() / cylinder_cell_)),
+        static_cast<int64_t>(std::floor(p.y() / cylinder_cell_)),
+        static_cast<int64_t>(std::floor(p.z() / cylinder_cell_))});
+    if (it == cylinder_grid_.end()) return false;
+    for (const int index : it->second) {
+      const Cylinder& cylinder = (*cylinders_)[static_cast<size_t>(index)];
+      const double t = cylinder.axial(p);
+      if (t < cylinder.t_min - 0.2 || t > cylinder.t_max + 0.2) continue;
+      const double residual = cylinder.radial(p) - cylinder.radius;
+      const double distance = std::abs(residual);
+      if (distance < best_distance) {
+        best_distance = distance;
+        best_residual = residual;
+        best = &cylinder;
+      }
+    }
+    if (best == nullptr || best_distance > config_.cylinder_gate) return false;
+    *out_cylinder = best;
+    *out_residual = best_residual;
+    return true;
+  };
 
   const Eigen::Index n = source_->cols();
   for (Eigen::Index i = 0; i < n; ++i) {
@@ -140,6 +211,42 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     //    (smoothed) height image, and - when a gate is configured - a residual
     //    inside that gate. Fine patches are the accurate ones, coarse patches
     //    keep sparsely sampled points in the problem.
+    // 0) Point-to-cylinder: a validated pole/trunk/pipe surface. This takes
+    //    priority over the patch cascade on purpose. The patch of a pole strip is
+    //    fitted *to the strip*, so its residual for a point on the strip is small
+    //    even though its surface is offset from the true cylinder by ~radius:
+    //    ranking the two models by |residual| therefore always prefers the patch
+    //    and loses the constraint (measured: park 5-scan 2.06 -> 2.79 mm when the
+    //    comparison was made). Priority is the correct rule - the cylinder is the
+    //    only model that is *geometrically* right for these points - and the
+    //    radius bias is handled by the weight (see SolverConfig::cylinder_weight).
+    if (use_cylinders_ && config_.cylinder_first) {
+      const Cylinder* cylinder = nullptr;
+      double r_cyl = 0.0;
+      if (cylinderResidual(p_W, &cylinder, &r_cyl)) {
+        const Vector3d d = p_W - cylinder->center;
+        const Vector3d normal = (d - cylinder->axis.dot(d) * cylinder->axis) /
+                                std::max(1e-9, r_cyl + cylinder->radius);
+        const double scale = std::sqrt(config_.cylinder_weight);
+        Row6d J_cyl = Row6d::Zero();
+        if (jacobians) {
+          J_cyl.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+          J_cyl.tail<3>() = normal.transpose() * R_T;
+          J_cyl *= scale;
+        }
+        const double r_scaled = scale * r_cyl;
+        ++effective;
+        cost += lossValue(r_scaled, delta_g);
+        if (jacobians) {
+          const double w = lossWeight(r_scaled, delta_g);
+          const Row6d wJ = w * J_cyl;
+          H_local.noalias() += wJ.transpose() * J_cyl;
+          b_local.noalias() += wJ.transpose() * r_scaled;
+        }
+        continue;
+      }
+    }
+
     const Voxel* voxel = nullptr;
     const VoxelMap* map = nullptr;
     double I_map = 0.0;
@@ -213,6 +320,35 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           }
         }
       }
+      // 1b-bis) Cylinder fallback when priority is off: use the pole geometry
+      //         only where the patch cascade found nothing.
+      if (use_cylinders_ && !config_.cylinder_first) {
+        const Cylinder* cylinder = nullptr;
+        double r_cyl = 0.0;
+        if (cylinderResidual(p_W, &cylinder, &r_cyl)) {
+          const Vector3d d = p_W - cylinder->center;
+          Vector3d normal = (d - cylinder->axis.dot(d) * cylinder->axis) /
+                            std::max(1e-9, r_cyl + cylinder->radius);
+          const double scale = std::sqrt(config_.cylinder_weight);
+          Row6d J_cyl = Row6d::Zero();
+          if (jacobians) {
+            J_cyl.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+            J_cyl.tail<3>() = normal.transpose() * R_T;
+            J_cyl *= scale;
+          }
+          const double r_scaled = scale * r_cyl;
+          ++effective;
+          cost += lossValue(r_scaled, delta_g);
+          if (jacobians) {
+            const double w = lossWeight(r_scaled, delta_g);
+            const Row6d wJ = w * J_cyl;
+            H_local.noalias() += wJ.transpose() * J_cyl;
+            b_local.noalias() += wJ.transpose() * r_scaled;
+          }
+          continue;
+        }
+      }
+
       // 1c) Unstructured fallback: no planar patch at all. A 1-D voxel still
       //     carries an exact point-to-line constraint (trunk / pole / scan ring),
       //     which is the only geometry a vegetation scene offers; a blob voxel
@@ -274,7 +410,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     const Vector3d p_img = voxel->T_C_W * p_W;
 
     // 2) point-to-plane residual of the height image
-    const double r = p_img.z() - I_map;
+    double r = p_img.z() - I_map;
 
     Matrix36 dpo_dxi = Matrix36::Zero();
     Row6d J = Row6d::Zero();

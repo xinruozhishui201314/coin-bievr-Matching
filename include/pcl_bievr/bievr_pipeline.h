@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "pcl_bievr/bievr_common.h"
+#include "pcl_bievr/bievr_cylinder.h"
 #include "pcl_bievr/bievr_solver.h"
 #include "pcl_bievr/bievr_voxel_map.h"
 
@@ -116,6 +117,41 @@ struct PipelineConfig {
   double blob_weight = 0.0;
   /// Weight of the in-plane axis of a 1-D voxel (see SolverConfig::line_perp_weight).
   double line_perp_weight = 0.0;
+  // ------------------------------------------------------------------- cylinders
+  /// Extract pole/trunk/pipe cylinders from the target cloud and register the
+  /// source points against them (see bievr_cylinder.h and SolverConfig's
+  /// cylinder_weight). A plane patch taken from a pole strip is offset from the
+  /// true surface by roughly the radius, so a cylinder is both a *better*
+  /// residual (unbiased, surface-aligned) and a constraint in a direction
+  /// (radial) that a strip's patch cannot express. Off on sparse/small clouds
+  /// where no cylinder reaches the extraction gates.
+  bool use_cylinders = true;
+  /// Weight of the point-to-cylinder term. 0.5 rather than 1.0 because the fitted
+  /// radius is systematically ~5 % small (a one-sided arc plus *range* noise
+  /// biases the curvature inward - measured -5.4 mm on a 12-20 cm pole, see
+  /// REVIEW.md 10.4), so the surface residual is used as a radial direction at a
+  /// modest weight. Measured effect (0.5 m / 5 deg prior): park single scan
+  /// 3.49 -> 2.07 mm, park submap 2.28 -> 2.06, street submap 1.17 -> 0.66,
+  /// grove/industrial neutral, multi-building +0.2-0.4 mm (0.55 -> 0.77).
+  double cylinder_weight = 0.5;
+  /// A source point is assigned to a cylinder only within this surface distance [m].
+  /// Loose on purpose (a 5 mm model bias + 2 cm sensor noise needs ~3 sigma); a
+  /// facade-dominated project can use 0.05 to stop poles from taking over points
+  /// near them (measured: multi-building submap 0.77 -> 0.38 mm, park 2.06 ->
+  /// 2.36 mm).
+  double cylinder_gate = 0.15;
+  /// true: a point inside a cylinder's gate is *only* registered to the cylinder.
+  /// This is a priority, not a model comparison on |residual|: the patch of a pole
+  /// strip is fitted *to the strip*, so its residual there is small even though its
+  /// surface is biased by ~radius. Ranking by residual was measured and is worse
+  /// (park submap 2.06 -> 2.79 mm). false: the patch cascade runs first and the
+  /// cylinder is only a fallback where no patch exists (multi-building submap
+  /// 0.77 -> 0.54 mm, park 2.06 -> 2.84 mm).
+  bool cylinder_first = true;
+  /// Extraction parameters. `voxel_size` is derived from `voxel_size` unless set.
+  CylinderConfig cylinder;
+  /// Extraction is skipped entirely on clouds below this size.
+  int64_t min_cylinder_points = 1000;
   /// Levels coarser than this are dropped (the finest level is always kept).
   /// 0 = derive it from the target extent: ratio * bbox diagonal. A 4 m voxel
   /// only makes sense if the scene is much larger than 4 m.
@@ -285,6 +321,9 @@ struct PipelineResult {
   double cost_ratio = 1.0;
   double elapsed_ms = 0.0;
   std::vector<LevelReport> levels;
+  int num_cylinders = 0;     ///< cylinders extracted from the target cloud
+  double cylinder_ms = 0.0;  ///< extraction time
+  int cylinder_points = 0;   ///< source points registered to a cylinder (finest level)
   int num_hypotheses = 0;    ///< hypotheses scored on the coarse level
   int best_hypothesis = 0;   ///< index of the refined one
   std::vector<double> hypothesis_costs;

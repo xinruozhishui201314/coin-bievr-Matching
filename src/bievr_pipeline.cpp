@@ -196,6 +196,21 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
              use_intensity ? &level.intensity : nullptr);
   }
 
+  // ---------------------------------------------------------------- cylinders
+  // Poles, trunks and pipes are extracted from the *target* cloud once, before
+  // the pyramid runs, so every level (and every hypothesis refinement) shares
+  // the same models. Extraction needs the full-resolution target: a 0.25 m voxel
+  // slice of a single scan holds too few points to fit a circle.
+  std::vector<Cylinder> cylinders;
+  double cylinder_ms = 0.0;
+  if (config.use_cylinders && static_cast<int64_t>(target.cols()) >= config.min_cylinder_points) {
+    const auto start = std::chrono::steady_clock::now();
+    cylinders = extractCylinders(target, config.cylinder);
+    cylinder_ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - start).count();
+  }
+  const std::vector<Cylinder>* cylinder_ptr = cylinders.empty() ? nullptr : &cylinders;
+
   // ------------------------------------------------------------ solver config
   const auto make_solver_config = [&](const Level& level, int level_index, int max_iterations) {
     SolverConfig cfg;
@@ -218,6 +233,9 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     // The unstructured (point-to-line) fallback is only meaningful on the finest
     // map: a 1-2 m voxel in an open field is a sliver, not a line.
     cfg.structure_max_voxel = level.voxel * 1.01;
+    cfg.cylinder_weight = config.cylinder_weight;
+    cfg.cylinder_gate = config.cylinder_gate;
+    cfg.cylinder_first = config.cylinder_first;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
     cfg.min_correspondence_count = 0;
@@ -266,6 +284,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       Solver solver(cascade, intensity_maps, level.source,
                     use_intensity ? &level.intensity : nullptr,
                     make_solver_config(level, l, config.max_iterations));
+      solver.setCylinders(cylinder_ptr);
       solver.align(T);
       out.last = solver.result();
       LevelReport report;
@@ -391,6 +410,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
         Isometry3d T = initial_guess * expUpdate(xi);
         Solver solver(score.map, score_points, use_intensity ? &score_intensity : nullptr,
                       make_solver_config(score, score_level, config.search_iterations));
+        solver.setCylinders(cylinder_ptr);
         solver.align(T);
         candidates.push_back(T);
         candidate_costs.push_back(solver.result().final_cost);
@@ -434,6 +454,25 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   const std::vector<LevelReport>& best_reports = best.reports;
   const double best_cost = best.last.final_cost;
   result.hypothesis_costs = hypothesis_costs;
+  result.num_cylinders = static_cast<int>(cylinders.size());
+  result.cylinder_ms = cylinder_ms;
+  if (!cylinders.empty()) {
+    // How many of the finest level's source points land on a cylinder surface.
+    const Level& fine_level = *levels[0];
+    const Matrix3X moved = (best.pose.linear() * fine_level.source).colwise() + best.pose.translation();
+    int on_cylinder = 0;
+    for (Eigen::Index i = 0; i < moved.cols(); ++i) {
+      for (const Cylinder& cylinder : cylinders) {
+        const double t = cylinder.axial(moved.col(i));
+        if (t < cylinder.t_min - 0.2 || t > cylinder.t_max + 0.2) continue;
+        if (std::abs(cylinder.radial(moved.col(i)) - cylinder.radius) <= config.cylinder_gate) {
+          ++on_cylinder;
+          break;
+        }
+      }
+    }
+    result.cylinder_points = on_cylinder;
+  }
   result.num_hypotheses = used_hypotheses;
 
   // -------------------------------------------------------------- assemble

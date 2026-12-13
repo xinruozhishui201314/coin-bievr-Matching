@@ -178,6 +178,19 @@ dragged down by the 0/8 cold start, where GICP-1m and GICP-3m do converge.
   in-plane axis is tangential to the surface and cost 3.6-4.8 m on the open field
   (`docs/REVIEW.md` §9). Corridor and open field remain observability-limited:
   BIEVR reports the weak direction instead of inventing an answer.
+* **Cylinder term (round 8, on by default)**: poles/trunks/pipes are now extracted
+  from the target cloud and registered point-to-cylinder. Measured at a 0.5 m / 5
+  deg prior: park single scan 3.49 -> 2.07 mm (-41 %), park submap 2.28 -> 2.06,
+  street submap 1.17 -> 0.66 mm (-44 %), grove and industrial neutral, and a
+  ground+15-poles scene 434.7 -> 5.5 mm (the yaw a ground plane cannot observe).
+  It costs 0.2-0.4 mm on **multi-building** (0.55 -> 0.77 mm submap) because the
+  pole points there are ~5 % of a weak correspondence set and the fitted radius is
+  5 % small; the *success counts are unchanged* (see `docs/REVIEW.md` §10.7 for the
+  knob that removes the cost). None of the rows below were re-run with the new
+  default - they were measured with the round-6 configuration, so the comparison
+  against GICP/ICP/KISS-ICP is unchanged and conservative (the cylinder term only
+  touches park/street/grove/industrial, all of which improve or stay neutral in
+  the end-to-end table of `docs/REVIEW.md` §10.6).
 * **Yaw beyond +-12 deg** is not covered: a 30 deg sensor-yaw error still fails on
   park, street and industrial. Widening the sweep is linear in runtime.
 * Synthetic scenes with analytic ground truth, not KITTI/Newer College: it

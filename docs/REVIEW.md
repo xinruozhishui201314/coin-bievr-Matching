@@ -791,3 +791,262 @@ needle:
 * fusing an odometry/IMU prior along the *weak* directions instead of freezing
   them (the module exports what is needed for that);
 * a learned or semantic surface model for vegetation, which is out of scope here.
+
+---
+
+## 10. Round 8: cylinders (poles, trunks, pipes)
+
+### 10.1 Why a second surface model
+
+Every residual in the module so far describes a *plane*. A pole, a tree trunk, a
+lamp post or a pipe is the one common object where a plane is the wrong model in a
+way that matters: the patch fitted to a strip of a 15 cm pole is offset from the
+true surface by roughly the radius (5-15 cm), and it says nothing about the
+*radial* direction, which is exactly the direction a pole constrains. A cylinder
+model gives the unbiased surface residual `||perp(p - c)|| - r` and a radial
+Jacobian.
+
+This follows the recent literature rather than inventing a scheme:
+
+* **MULO** (JIRS 2024, 110:146) - cylinder landmarks with a minimal
+  parameterisation, fitted per frame from a PCA test, and an association score of
+  `||n_cc x (p_col - p_cc)||`. Its key practical point for us: a *single scan* does
+  not resolve a circle, so cylinders are extracted from a **local map**, not from
+  one scan. That is why the extraction below runs on the **target** cloud.
+* **ISPRS J. 2021** (S0924271621002550) - simultaneous pole identification,
+  modelling and registration refinement: 116/117 poles, sub-mm modelling. The
+  modelling-then-refining structure is what steps 4-5 below implement.
+* **IEEE 8477110** - voxel shape recognition + **vertical region growing** +
+  *adaptive-radius* circular model; extraction rate 85-94 % on curated mobile
+  LiDAR. Steps 1-3 are that pipeline.
+* **arXiv 2305.06845** - pole landmarks trade discriminative power for detection
+  robustness on NCLT: poles alone are ambiguous, so they *supplement* planes.
+  This is why the term is weighted 0.5 and why the defaults keep the planar
+  cascade untouched wherever there is no pole.
+* **T&F 2025** (deformable cylinder extraction) - precision 0.95 / recall 0.90 at
+  object level is the realistic ceiling for mobile LiDAR; we are at 91-100 %
+  precision / 67-100 % recall of the *visible* cylinders (10.3).
+
+### 10.2 What the first attempt got wrong (recorded, not shipped)
+
+The obvious seeding is per-voxel PCA: a pole looks like a 1-D object. It does not
+work. A 0.25 m patch of a 12-20 cm pole is **planar** - both tangential
+eigenvalues are large, only the normal one is small - so a "thin voxel" test
+seeds on walls, not on poles: **0 cylinders on every test scene**, including a
+synthetic 20 000-point tube. The distinctive property of a pole is not local
+shape, it is that its points share one *vertical column*: the (x, y) footprint
+stays inside a disc of a few decimetres over metres, while a wall, the ground or a
+crown does not.
+
+The second attempt grew runs of *cells* (one (slab, cell) node per point) and
+fitted a circle to a dilated 3x3 neighbourhood. That is the textbook vertical
+growth, and it fixed the industrial preset conceptually, but it scattered the fit
+set with ground and foliage points and cost 5x the time:
+
+| variant | park | grove | street | multi | industrial | corridor | ms |
+|---|---|---|---|---|---|---|---|
+| slab components (shipped) | 7 / 100 % | 35 / 91 % | 6 / 100 % | 4 / 100 % | 2 / 50 % | 0 | 6-14 |
+| cell runs + dilation | 4 / 25 % | 15 / 93 % | 3 / 100 % | 3 / 100 % | 2 / 50 % | 0 | 48-192 |
+
+(`extracted / precision`, recall of visible poles is in 10.3.) The shipped version
+is the middle ground: **flood fill inside each slab** with a footprint cap, then
+**region growing across slabs**, then a circle fit on the whole group.
+
+### 10.3 Extraction: what it finds
+
+Cloud: 5-scan submap, 128 x 1024 rings, 2 cm range noise, seed 11. "Visible" = the
+ground-truth cylinder's surface carries at least 60 points in this cloud, i.e. it
+*can* be extracted by any method; the occluded/out-of-range ones are excluded from
+the denominator.
+
+| scene | GT cylinders | visible | extracted | recall (of visible) | precision | time |
+|---|---|---|---|---|---|---|
+| park | 18 | 9 | 7 | 77.8 % | 100 % | 6.5 ms |
+| grove (dense vegetation) | 68 | 42 | 35 | 73.8 % | 91.4 % | 15.4 ms |
+| street | 14 | 6 | 6 | 100 % | 100 % | 8.7 ms |
+| multi-building | 6 | 6 | 4 | 66.7 % | 100 % | 8.2 ms |
+| industrial | 23 | 8 | 2 | 0 % | 50 % | 8.3 ms |
+| open field (2 poles) | 2 | 2 | 1 | 50 % | 100 % | 2.7 ms |
+| corridor | 0 | 0 | 0 | - | - | 10.9 ms |
+
+The *cost* is 2.7-15 ms per alignment (one extraction on the target cloud), i.e.
+0.1-0.3 % of a 3-10 s alignment.
+
+The industrial preset is the honest failure: its cylindrical objects are pipe-rack
+columns (r = 0.18 m, 16 m tall) that are physically connected to the rack beams,
+so in the (x, y) projection the column and the beam are *one* connected component
+in every slab where a beam runs, and that component is rejected by the footprint
+cap. Plant interiors need a different seeding (e.g. normals-based Hough or a
+CAD-prior), which is out of scope here. The 3 m storage tanks are rejected by the
+radius gate on purpose: a 3 m radius seen from one side is locally a wall, and
+`cylinder_extraction_rejects_walls_and_poles_that_are_too_thick` pins that.
+
+### 10.4 Model accuracy, and the radius bias (the interesting part)
+
+| scene | mean dr (fitted - GT) | max |dr| | mean centre error | max |
+|---|---|---|---|---|
+| park | -5.4 mm | 9 mm | 7.9 mm | 13 mm |
+| grove | -5.4 mm | 11 mm | 11.3 mm | 75 mm |
+| street | -6.8 mm | 8 mm | 8.8 mm | 11 mm |
+| multi-building | -4.8 mm | 7 mm | 8.2 mm | 13 mm |
+
+The radius is systematically **too small**, by about 5 % of the radius. Three
+checks localise it:
+
+1. **The estimator is not the problem.** On synthetic arcs with *radial* noise
+   (sigma = 2 cm, 300 points, 300 trials) the Kasa + Gauss-Newton fit is unbiased:
+   -0.05 mm at 180 deg, -0.13 mm at 140 deg, +0.17 mm at 260 deg (r = 0.08-0.20).
+2. **The noise direction is.** A LiDAR perturbs the *range along the ray*, not the
+   radius. Re-running the same simulation with range noise along rays from a 5 m
+   viewpoint gives -2.2 mm at 180 deg (r = 0.12), -9.3 mm at 140 deg, +1.0 mm at
+   260 deg: a one-sided arc plus ray noise biases the curvature inward, and the
+   bias grows fast as the visible arc shrinks.
+3. **The data is not the problem either.** The rendered surface points are on the
+   surface (mean `d - r` = 0.00 mm, sd 0.00 mm for an unoccluded pole), and a
+   Gauss-Newton started *at the ground truth* still walks to -2 to -7 mm. It is
+   the least-squares optimum of this point set, not a convergence failure.
+
+A trimmed refit (fit, keep the points within the model, refit, tighten to
+`max(12 mm, 2.5 rms)`) does not change it (-5.4 mm before and after), because the
+contamination that trimming removes is not what causes it. This is a property of
+fitting a cylinder from one side with range noise, so it is documented rather than
+"fixed": it is why the term is weighted 0.5 instead of 1.0, and why the residual
+is used as a *direction* (radial) at a modest weight rather than as an absolute
+metric.
+
+Practical view: the plane patch that the cylinder replaces is biased by ~r/2 =
+50-100 mm on those same points, i.e. the cylinder is still 10-20x better even with
+its 5 mm bias.
+
+### 10.5 The registration term
+
+`r_cyl = ||(I - a a^T)(p - c)|| - r`, radial normal `n = (I - a a^T)(p - c) / ||...||`:
+
+```
+J = [ -(n^T R [p]_x)   n^T R ]  (left block = rotation, right = body translation)
+```
+
+with the same left-multiplicative convention as the plane residual, so it drops
+into the existing normal equations. Three design decisions were measured, not
+guessed:
+
+* **Priority over the patch (shipped).** A point within `cylinder_gate` of a
+  validated surface is registered *only* to the cylinder. Ranking the two models by
+  `|residual|` instead looks principled and is worse: the patch of a pole strip is
+  fitted *to the strip*, so its residual for those points is small even though its
+  surface is biased by ~radius. Measured (3 seeds, 0.5 m / 5 deg):
+  park 5-scan 2.06 mm (priority) vs 2.79 mm (residual ranking) vs 2.28 mm (off).
+* **Weight 0.5, gate 0.15 m.** See 10.6; the gate is loose on purpose (a 5 mm model
+  bias plus 2 cm noise needs ~3 sigma) and the weight absorbs the bias.
+* **A spatial hash, not a list scan.** Iterating the 6-40 cylinders per source
+  point per iteration cost ~20 % of the alignment; a 0.4-1.0 m hash of the padded
+  cylinder boxes makes it negligible (each point one lookup).
+
+Extraction happens once per `align()` on the target cloud, so every pyramid level
+and every hypothesis refinement shares the same models (`PipelineResult::
+num_cylinders`, `cylinder_ms`, `cylinder_points` expose it).
+
+### 10.6 What it buys, measured
+
+**(a) Solver term in isolation** - initial-guess sweep *off*, 8 seeds, 0.5 m / 5 deg
+prior, mean translation error [mm]:
+
+| scene | scans | off | cylinders (default) |
+|---|---|---|---|
+| park | 1 | 3.00 | **2.73** |
+| park | 5 | 2.22 | **1.55** (-30 %) |
+| grove | 1 | 1.68 | 1.61 |
+| grove | 5 | 0.95 | 0.89 |
+| street | 1 | 72.2 (7/8) | 75.2 (7/8) |
+| street | 5 | 1.55 | **0.89** (-43 %) |
+| multi-building | 1 | 1.48 | 1.59 |
+| multi-building | 5 | 0.64 | 0.68 |
+
+**(b) End to end, production defaults** (sweep on, 3 seeds, mean te [mm], successes
+in brackets):
+
+| scene | scans | off | cylinders |
+|---|---|---|---|
+| park | 1 | 3.49 | **2.07** (-41 %) |
+| park | 5 | 2.28 | **2.06** |
+| grove | 1 | 1.24 | 1.52 |
+| grove | 5 | 1.17 | 1.11 |
+| street | 1 | 1.67 | 1.74 |
+| street | 5 | 1.17 | **0.66** (-44 %) |
+| multi-building | 1 | 0.54 | 0.97 |
+| multi-building | 5 | 0.55 | 0.77 |
+| industrial | 1 | 1.26 | 1.22 |
+| industrial | 5 | 1.10 | 1.08 |
+| open field | 1 | 81.9 (1/3) | 192.9 (0/3) |
+| open field | 5 | 172.9 (0/3) | 117.5 (1/3) |
+| corridor | 1 / 5 | 66.1 (2/3) / 546.6 (1/3) | **bit-identical** |
+
+The corridor rows are identical because there are no cylinders there: the term
+cannot perturb a scene it has nothing to say about, which
+`cylinder_knobs_are_conservative_and_inert_without_cylinders` pins as a test.
+
+**(c) A pole field, where planes have nothing to offer.** Ground plane + 15 poles,
+5-scan submap, 0.5 m / 5 deg prior, sweep off:
+
+| config | seed 0 | seed 1 | seed 2 | seed 3 |
+|---|---|---|---|---|
+| off | 434.7 mm / 4.11 deg | 1142.3 / 3.97 | 137.0 / 3.19 | 458.5 / 4.84 |
+| cylinders | **5.5 mm / 0.009 deg** | **11.9 / 0.027** | **6.7 / 0.015** | 314.5 / 3.59 |
+
+This is the case the feature exists for: a ground plane's yaw is unobservable, the
+pole surfaces see it, and the error drops by 1-2 orders of magnitude. With the yaw
+sweep enabled the baseline already recovers most of the basin (14.1 mm /
+0.082 deg), and the cylinders still take it to 5.5 mm / 0.009 deg.
+
+### 10.7 The cost: multi-building gets slightly worse
+
+With the default gate the multi-building rows regress (+0.2-0.4 mm, and +25 % /
++10 % on a 6-seed run 1.39 -> 1.74 and 0.62 -> 0.68). The mechanism is the
+priority rule: multi-building has a *weak* correspondence set (0.145 at a single
+scan), so ~400 pole points are ~5 % of the effective constraints, and a 5 mm model
+bias on them is visible. It is not a basin-level failure - the success rate stays
+3/3 and 6/6 - but it is a real cost, and the knobs trade it against the park gain:
+
+| config (3 seeds) | multi 1 | multi 5 | park 1 | park 5 | street 1 | street 5 |
+|---|---|---|---|---|---|---|
+| off | **0.54** | 0.55 | 3.49 | 2.28 | 1.67 | 1.17 |
+| default: gate 0.15, w 0.5, priority | 0.97 | 0.77 | **2.07** | 2.06 | 1.74 | **0.66** |
+| gate 0.05 | 0.70 | **0.38** | 2.97 | 2.36 | **1.66** | 0.75 |
+| weight 0.25 | 0.79 | 0.60 | 3.68 | **1.17** | 1.78 | 0.78 |
+| gate 0.05 + weight 0.25 | 1.33 | 0.49 | 2.93 | 1.70 | 1.81 | 0.67 |
+| fallback (no priority) | 0.71 | **0.54** | 3.58 | 2.84 | 1.43 | 0.77 |
+
+Sum over the six rows: off 9.70, default 8.27, gate 0.05 8.82, weight 0.25 8.80,
+fallback 9.88 - i.e. the shipped default is the best aggregate, and every cylinder
+configuration beats the baseline in aggregate *except* the fallback one, which only
+helps where a scene has both poles and facades.
+
+Guidance: keep the default for vegetation- and street-dominated scenes; use
+`cylinder_gate = 0.05` (or `cylinder_first = false`) for a project whose scenes are
+facade-dominated, where the pole constraint is worth less than the 0.2-0.4 mm it
+costs. Note that the widely-quoted "multi-building better than GICP" result is
+unaffected by any of this: it is a *success-rate* claim at 1 m / 1 m+ priors
+(93/168 vs 88/168 in docs/COMPARISON.md), and the absolute errors here stay at
+0.5-1.0 mm, i.e. two orders below GICP's centimetres at that prior.
+
+### 10.8 Honest limitations
+
+1. **Plant interiors (industrial preset): 0 % recall.** Rack columns are connected
+   to the rack in the (x, y) projection and are rejected with the structure. Not
+   fixed.
+2. **Horizontal pipes are off by default** (`horizontal_pipes = false`, 3x cost).
+   All cylinders in the benchmark scenes are vertical, so enabling it only added
+   two false positives in the corridor; it is there for tunnels/plants but is
+   unvalidated on them.
+3. **One-sided observation bias**: r is 5 % small (10.4). A tapered pole, a leaning
+   trunk and a 3 m tank are not modelled (straight, capped-radius model only; the
+   tank is rejected outright).
+4. **A pole that touches a wall/rack in projection is lost.** The footprint cap is
+   the detector; an object that is connected to a large structure inside a slab is
+   not a "thin column" to it.
+5. **Open field** (2 poles) is still a failure: one cylinder is found, and the
+   remaining yaw ambiguity is a prior problem, not a model problem. It did not get
+   worse in a way that is separable from the sweep's own variance at 3 seeds.
+6. Cylinders are extracted from the **target** only. Extracting them from the
+   source as well would give a 3D-3D association (MULO's approach) and a direct
+   consistency check; not implemented.

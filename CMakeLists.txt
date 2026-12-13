@@ -41,6 +41,7 @@ add_library(bievr
   src/bievr_common.cpp
   src/bievr_voxel_map.cpp
   src/bievr_solver.cpp
+  src/bievr_cylinder.cpp
   src/bievr_pipeline.cpp
   src/bievr_api.cpp
 )
