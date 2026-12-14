@@ -1256,6 +1256,48 @@ TEST(timing_reports_the_stages) {
   CHECK(parts <= outcome.result.elapsed_ms + 1.0);
 }
 
+TEST(fallback_resolution_matches_the_reference_path) {
+  // resolveFast() is `voxelAtFast(p) ? nearestObservedVoxelFast(p) : nullptr`
+  // collapsed into a single hash probe through a precomputed per-cell candidate
+  // list. It must return exactly the same voxel for every probe - including the
+  // "containing voxel exists but a neighbour's centroid is closer" case, which is
+  // the one a naive nearest-centroid rewrite gets wrong.
+  const scene::Scene scene = scene::makeIndustrialScene(6, 24.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X points = scene::toPointMatrix(pair.target);
+
+  bievr::VoxelMapConfig config;
+  config.voxel_size = 0.4;
+  config.pixel_size = 0.04;
+  bievr::VoxelMap map(config);
+  CHECK(map.integrate(points));
+
+  int resolved = 0;
+  int containing = 0;
+  int different_from_centroid = 0;
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<double> index(0.0, static_cast<double>(points.cols() - 1));
+  std::uniform_real_distribution<double> jitter(-0.3, 0.3);
+  for (int i = 0; i < 4000; ++i) {
+    const bievr::Vector3d base = points.col(static_cast<Eigen::Index>(index(rng)));
+    const bievr::Vector3d p = base + bievr::Vector3d(jitter(rng), jitter(rng), jitter(rng));
+    const bievr::Voxel* direct = map.voxelAtFast(p);
+    const bievr::Voxel* reference = (direct != nullptr) ? direct : map.nearestObservedVoxelFast(p);
+    const bievr::Voxel* fast = map.resolveFast(p);
+    CHECK(fast == reference);
+    if (fast == nullptr) continue;
+    ++resolved;
+    if (direct != nullptr) {
+      ++containing;
+      // The containing voxel is not necessarily the nearest centroid.
+      if (map.nearestObservedVoxelFast(p) != direct) ++different_from_centroid;
+    }
+  }
+  CHECK(resolved > 1500);
+  CHECK(containing > 500);
+  CHECK(different_from_centroid > 0);  // both branches are actually exercised
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
