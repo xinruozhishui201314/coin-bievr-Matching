@@ -211,6 +211,59 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   }
   const std::vector<Cylinder>* cylinder_ptr = cylinders.empty() ? nullptr : &cylinders;
 
+  // ----------------------------------------------------- source-side cylinders
+  // Extracted from the *full* source cloud (a 0.125 m thinned level has too few
+  // points for a circle fit), so every level shares one set of models.
+  std::vector<Cylinder> source_cylinders;
+  double source_cylinder_ms = 0.0;
+  if (config.use_source_cylinders && config.use_cylinders && !cylinders.empty() &&
+      static_cast<int64_t>(source.cols()) >= config.min_cylinder_points) {
+    const auto start = std::chrono::steady_clock::now();
+    source_cylinders = extractCylinders(source, config.cylinder);
+    source_cylinder_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - start).count();
+  }
+  const std::vector<Cylinder>* source_cylinder_ptr =
+      source_cylinders.empty() ? nullptr : &source_cylinders;
+  int cylinder_matches = 0;
+  {
+    // A match count for diagnostics only, at the caller's initial guess.
+    if (source_cylinder_ptr != nullptr && cylinder_ptr != nullptr) {
+      const SourceCylinderBinding probe = bindSourceCylinders(
+          Matrix3X(source.leftCols(0)), source_cylinders, cylinders, initial_guess, config.cylinder_binding);
+      for (const int target : probe.target_of_cylinder) {
+        if (target >= 0) ++cylinder_matches;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- point planes
+  // A k-NN plane index of the *target* cloud, built once: every level and every
+  // hypothesis refinement queries the same model. Unlike the voxel patches it
+  // does not depend on the pyramid, so it costs one build per alignment.
+  PointPlaneIndex point_planes;
+  double point_plane_ms = 0.0;
+  if (config.use_point_planes && config.point_plane_weight > 0.0 &&
+      static_cast<int64_t>(target.cols()) >= config.min_point_plane_points) {
+    PointPlaneConfig pp = config.point_plane;
+    const auto start = std::chrono::steady_clock::now();
+    point_planes.build(target, pp);
+    point_plane_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - start).count();
+  }
+  const PointPlaneIndex* point_plane_ptr = point_planes.empty() ? nullptr : &point_planes;
+
+  // Every Solver that sees source points must get *all* the shared models. The
+  // polish stage used to be constructed without them, which silently dropped the
+  // cylinder/plane terms from the last (and most accurate) solve of every
+  // alignment - a defect that only a diagnostic counter made visible. Attaching
+  // through one helper keeps the three construction sites (pyramid, polish,
+  // polish guard) in sync.
+  const auto attach_terms = [&](Solver& solver) {
+    solver.setCylinders(cylinder_ptr);
+    solver.setPointPlanes(point_plane_ptr);
+  };
+
   // ------------------------------------------------------------ solver config
   const auto make_solver_config = [&](const Level& level, int level_index, int max_iterations) {
     SolverConfig cfg;
@@ -236,6 +289,11 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     cfg.cylinder_weight = config.cylinder_weight;
     cfg.cylinder_gate = config.cylinder_gate;
     cfg.cylinder_first = config.cylinder_first;
+    cfg.cylinder_relative = config.use_source_cylinders;
+    const double pp_max_voxel =
+        config.point_plane_max_voxel > 0.0 ? config.point_plane_max_voxel : config.voxel_size * 1.01;
+    cfg.point_plane_weight = (level.voxel <= pp_max_voxel) ? config.point_plane_weight : 0.0;
+    cfg.point_plane_prefer = config.point_plane_prefer;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
     cfg.min_correspondence_count = 0;
@@ -284,7 +342,16 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       Solver solver(cascade, intensity_maps, level.source,
                     use_intensity ? &level.intensity : nullptr,
                     make_solver_config(level, l, config.max_iterations));
-      solver.setCylinders(cylinder_ptr);
+      attach_terms(solver);
+      // 3D-3D cylinder association for *this* level's source points, from the
+      // pose the level starts at (the association is stable over a level: the
+      // pose moves by far less than the 0.4 m line gate).
+      SourceCylinderBinding binding;
+      if (source_cylinder_ptr != nullptr && !cylinders.empty()) {
+        binding = bindSourceCylinders(level.source, source_cylinders, cylinders, T,
+                                      config.cylinder_binding);
+      }
+      solver.setSourceCylinders(source_cylinder_ptr, source_cylinder_ptr != nullptr ? &binding : nullptr);
       solver.align(T);
       out.last = solver.result();
       LevelReport report;
@@ -318,6 +385,17 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
         std::vector<const VoxelMap*> cascade{&fine.map};
         Solver polish(cascade, std::vector<const VoxelMap*>(), fine.source,
                       use_intensity ? &fine.intensity : nullptr, polish_cfg);
+        attach_terms(polish);
+        // The biased cylinder residual is kept out of the tight polish (see
+        // PipelineConfig::cylinder_in_polish); the k-NN plane belongs there.
+        if (!config.cylinder_in_polish) polish.setCylinders(nullptr);
+        SourceCylinderBinding polish_binding;
+        if (source_cylinder_ptr != nullptr && !cylinders.empty()) {
+          polish_binding = bindSourceCylinders(fine.source, source_cylinders, cylinders, T,
+                                               config.cylinder_binding);
+        }
+        polish.setSourceCylinders(source_cylinder_ptr,
+                                  source_cylinder_ptr != nullptr ? &polish_binding : nullptr);
         const Isometry3d T_before = T;
         const LevelReport before = out.reports[0];
         const SolverResult base_result = out.last;
@@ -329,6 +407,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
           Solver baseline(cascade, std::vector<const VoxelMap*>(), fine.source,
                           use_intensity ? &fine.intensity : nullptr,
                           make_solver_config(fine, 0, 1));
+          attach_terms(baseline);
           const double cost_before = baseline.evaluateCost(T_before);
           const double cost_after = baseline.evaluateCost(T);
           accept = accept && (cost_after <= cost_before + 1e-9);
@@ -337,6 +416,12 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
         if (accept) {
           out.last = polished;
           out.last.final_cost = reported_cost;
+          // Diagnostics follow the *number of points the model reached*, so keep
+          // the pyramid's counts when the polish runs without that term.
+          out.last.point_plane_points =
+              std::max(polished.point_plane_points, base_result.point_plane_points);
+          out.last.relative_cylinder_points =
+              std::max(polished.relative_cylinder_points, base_result.relative_cylinder_points);
           LevelReport report = before;
           report.loss_delta = config.polish_loss_delta;
           report.iterations = before.iterations + polished.iterations;
@@ -456,6 +541,13 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   result.hypothesis_costs = hypothesis_costs;
   result.num_cylinders = static_cast<int>(cylinders.size());
   result.cylinder_ms = cylinder_ms;
+  result.num_source_cylinders = static_cast<int>(source_cylinders.size());
+  result.cylinder_matches = cylinder_matches;
+  result.source_cylinder_ms = source_cylinder_ms;
+  result.relative_cylinder_points = best_solver_result.relative_cylinder_points;
+  result.num_point_planes = point_planes.numPlanesValid();
+  result.point_plane_ms = point_plane_ms;
+  result.point_plane_points = best_solver_result.point_plane_points;
   if (!cylinders.empty()) {
     // How many of the finest level's source points land on a cylinder surface.
     const Level& fine_level = *levels[0];

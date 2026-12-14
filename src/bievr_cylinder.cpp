@@ -128,6 +128,75 @@ struct CellHash {
 
 }  // namespace
 
+SourceCylinderBinding bindSourceCylinders(const Matrix3X& source,
+                                          const std::vector<Cylinder>& source_cylinders,
+                                          const std::vector<Cylinder>& target_cylinders,
+                                          const Isometry3d& T, const CylinderBindingConfig& config) {
+  SourceCylinderBinding binding;
+  binding.cylinder_of_point.assign(static_cast<size_t>(source.cols()), -1);
+  binding.radial_distance.assign(static_cast<size_t>(source.cols()), 0.0);
+  binding.target_of_cylinder.assign(source_cylinders.size(), -1);
+  if (source_cylinders.empty() || source.cols() == 0) return binding;
+
+  // --- 3D-3D association, from the pose the level starts at. The rotation moves
+  // the source axis into the target frame; the axis *lines* then have to
+  // coincide. No radius enters this test except as a loose sanity ratio.
+  const Matrix3d R = T.linear();
+  const Vector3d t = T.translation();
+  const double cos_max = std::cos(config.max_axis_angle_deg * M_PI / 180.0);
+  for (size_t a = 0; a < source_cylinders.size(); ++a) {
+    const Cylinder& s_cyl = source_cylinders[a];
+    const Vector3d s_axis = (R * s_cyl.axis).normalized();
+    const Vector3d s_center = R * s_cyl.center + t;
+    int best = -1;
+    double best_distance = std::numeric_limits<double>::infinity();
+    for (size_t b = 0; b < target_cylinders.size(); ++b) {
+      const Cylinder& t_cyl = target_cylinders[b];
+      if (std::abs(s_axis.dot(t_cyl.axis)) < cos_max) continue;
+      const double ratio = t_cyl.radius / std::max(1e-9, s_cyl.radius);
+      if (ratio < config.min_radius_ratio || ratio > config.max_radius_ratio) continue;
+      // Distance between two (nearly) parallel lines: perpendicular offset of the
+      // centres, minus the component along the common axis.
+      Vector3d d = s_center - t_cyl.center;
+      d -= t_cyl.axis.dot(d) * t_cyl.axis;
+      const double distance = d.norm();
+      if (distance < best_distance) {
+        best_distance = distance;
+        best = static_cast<int>(b);
+      }
+    }
+    if (best >= 0 && best_distance <= config.max_line_distance) {
+      binding.target_of_cylinder[a] = best;
+    }
+  }
+
+  // --- per-point binding to the source cylinders (a source point keeps its own
+  // relative position, so its radial distance is fixed here, in the source frame).
+  for (Eigen::Index i = 0; i < source.cols(); ++i) {
+    const Vector3d p = source.col(i);
+    double best_residual = config.gate;
+    int best = -1;
+    double best_radial = 0.0;
+    for (size_t a = 0; a < source_cylinders.size(); ++a) {
+      const Cylinder& s_cyl = source_cylinders[a];
+      const double axial = s_cyl.axial(p);
+      if (axial < s_cyl.t_min - config.axial_margin || axial > s_cyl.t_max + config.axial_margin) {
+        continue;
+      }
+      const double radial = s_cyl.radial(p);
+      const double residual = std::abs(radial - s_cyl.radius);
+      if (residual <= best_residual) {
+        best_residual = residual;
+        best = static_cast<int>(a);
+        best_radial = radial;
+      }
+    }
+    binding.cylinder_of_point[static_cast<size_t>(i)] = best;
+    binding.radial_distance[static_cast<size_t>(i)] = best_radial;
+  }
+  return binding;
+}
+
 std::vector<Cylinder> extractCylinders(const Matrix3X& points, const CylinderConfig& config) {
   std::vector<Cylinder> cylinders;
   const Eigen::Index n = points.cols();

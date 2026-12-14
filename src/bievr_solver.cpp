@@ -161,9 +161,24 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   const bool use_int = use_intensity_;
   const bool use_cylinders_ = config_.cylinder_weight > 0.0 && cylinders_ != nullptr &&
                               !cylinders_->empty();
+  const bool use_point_planes_ = config_.point_plane_weight > 0.0 &&
+                                 point_planes_ != nullptr && !point_planes_->empty();
+  const Eigen::Index num_source = source_->cols();
+  if (use_point_planes_) {
+    if (point_plane_cached_.size() != static_cast<size_t>(num_source)) {
+      point_plane_cached_.assign(static_cast<size_t>(num_source), 0);
+      point_plane_centroid_.assign(static_cast<size_t>(num_source), Vector3d::Zero());
+      point_plane_normal_.assign(static_cast<size_t>(num_source), Vector3d::UnitZ());
+      point_plane_anchor_.assign(static_cast<size_t>(num_source), Vector3d::Zero());
+    }
+  }
+  const double point_plane_refresh_sq =
+      config_.point_plane_refresh * config_.point_plane_refresh;
 
   double cost = 0.0;
   int effective = 0;
+  int n_point_plane = 0;
+  int n_relative_cylinder = 0;
   int n_intensity = 0;
   int unmatched = 0;
 
@@ -173,6 +188,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   // Nearest validated cylinder whose surface the point is on (within the gate and
   // inside the observed axial span). Returns the *surface* residual,
   // ||perp|| - radius, and the cylinder itself.
+  const bool use_relative_cylinders_ =
+      config_.cylinder_relative && use_cylinders_ && source_cylinders_ != nullptr &&
+      source_binding_ != nullptr && !source_cylinders_->empty() &&
+      source_binding_->cylinder_of_point.size() == static_cast<size_t>(source_->cols());
   const auto cylinderResidual = [&](const Vector3d& p, const Cylinder** out_cylinder,
                                     double* out_residual) {
     const Cylinder* best = nullptr;
@@ -201,9 +220,141 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     return true;
   };
 
+  // Relative (source -> target, radius-ratio) cylinder residual: the source point
+  // keeps its own relative offset rho_s / r_s on its own cylinder, which cancels
+  // the extraction's radius bias (see SolverConfig::cylinder_relative). Returns
+  // false when the point has no source cylinder or its cylinder has no target
+  // counterpart at this pose, in which case the absolute residual is used.
+  const auto relativeCylinderResidual = [&](Eigen::Index i, const Vector3d& p,
+                                            const Cylinder** out_cylinder, double* out_residual) {
+    if (!use_relative_cylinders_) return false;
+    const size_t k = static_cast<size_t>(i);
+    if (k >= source_binding_->cylinder_of_point.size()) return false;
+    const int source_index = source_binding_->cylinder_of_point[k];
+    if (source_index < 0) return false;
+    if (static_cast<size_t>(source_index) >= source_binding_->target_of_cylinder.size()) return false;
+    const int target_index = source_binding_->target_of_cylinder[static_cast<size_t>(source_index)];
+    if (target_index < 0) return false;
+    if (static_cast<size_t>(target_index) >= cylinders_->size()) return false;
+    const Cylinder& target = (*cylinders_)[static_cast<size_t>(target_index)];
+    const Cylinder& source = (*source_cylinders_)[static_cast<size_t>(source_index)];
+    if (source.radius <= 1e-6) return false;
+    const double axial = target.axial(p);
+    if (axial < target.t_min - 0.2 || axial > target.t_max + 0.2) return false;
+    const double expected = (target.radius / source.radius) * source_binding_->radial_distance[k];
+    const double residual = target.radial(p) - expected;
+    if (std::abs(residual) > config_.cylinder_gate) return false;
+    *out_cylinder = &target;
+    *out_residual = residual;
+    return true;
+  };
+
+  // Per-point (k-NN) plane residual of the target. The matched target point is
+  // cached per source point and only re-queried when the source point has moved
+  // more than `point_plane_refresh` from where the plane was taken: a KD-tree
+  // query per point per iteration would cost more than the whole rest of the
+  // solve, and the plane stays valid while the point stays inside the
+  // neighbourhood.
+  const auto pointPlaneResidual = [&](Eigen::Index i, const Vector3d& p,
+                                      double* out_r, Vector3d* out_normal) {
+    if (!use_point_planes_) return false;
+    const size_t k = static_cast<size_t>(i);
+    if (point_plane_cached_[k] != 0 &&
+        (p - point_plane_anchor_[k]).squaredNorm() <= point_plane_refresh_sq) {
+      *out_r = point_plane_normal_[k].dot(p - point_plane_centroid_[k]);
+      *out_normal = point_plane_normal_[k];
+      return true;
+    }
+    Vector3d centroid = Vector3d::Zero();
+    Vector3d normal = Vector3d::UnitZ();
+    if (!point_planes_->planeAt(p, &centroid, &normal)) {
+      point_plane_cached_[k] = 0;
+      return false;
+    }
+    point_plane_cached_[k] = 1;
+    point_plane_centroid_[k] = centroid;
+    point_plane_normal_[k] = normal;
+    point_plane_anchor_[k] = p;
+    *out_r = normal.dot(p - centroid);
+    *out_normal = normal;
+    return true;
+  };
+
   const Eigen::Index n = source_->cols();
   for (Eigen::Index i = 0; i < n; ++i) {
     const Vector3d p_W = R_T * source_->col(i) + t_T;
+
+    // Point-to-plane accumulation for a plane given by (normal, residual at the
+    // current pose). Shared by the voxel-plane fallback and the k-NN plane.
+    const auto accumulatePlane = [&](const Vector3d& normal, double r, double weight) {
+      const double scale = std::sqrt(weight);
+      const double r_scaled = scale * r;
+      Row6d J = Row6d::Zero();
+      if (jacobians) {
+        J.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
+        J.tail<3>() = normal.transpose() * R_T;
+        J *= scale;
+      }
+      ++effective;
+      cost += lossValue(r_scaled, delta_g);
+      if (jacobians) {
+        const double w = lossWeight(r_scaled, delta_g);
+        const Row6d wJ = w * J;
+        H_local.noalias() += wJ.transpose() * J;
+        b_local.noalias() += wJ.transpose() * r_scaled;
+      }
+    };
+    // k-NN plane fallback: returns true when it took the point.
+    const auto useKnnPlane = [&]() -> bool {
+      if (!use_point_planes_) return false;
+      double r_knn = 0.0;
+      Vector3d n_knn = Vector3d::UnitZ();
+      if (!pointPlaneResidual(i, p_W, &r_knn, &n_knn)) return false;
+      if (config_.max_correspondence_distance > 0.0 &&
+          std::abs(r_knn) > config_.max_correspondence_distance) {
+        return false;
+      }
+      accumulatePlane(n_knn, r_knn, config_.point_plane_weight);
+      ++n_point_plane;
+      return true;
+    };
+    // Point-to-cylinder. The *relative* model is tried first: it needs a source
+    // cylinder on the same pole and an association, and when both exist it is
+    // the one whose residual does not contain the extraction's radius bias. The
+    // absolute model (rho - r_t) is the fallback, so a point whose pole was not
+    // extracted from the source still gets a (slightly biased) constraint.
+    const auto useCylinder = [&](Eigen::Index index, const Vector3d& p) -> bool {
+      if (!use_cylinders_) return false;
+      const Cylinder* cylinder = nullptr;
+      double r_cyl = 0.0;
+      bool relative = relativeCylinderResidual(index, p, &cylinder, &r_cyl);
+      if (!relative && !cylinderResidual(p, &cylinder, &r_cyl)) return false;
+      // Unit radial direction of the *target* axis: the direction in which the
+      // surface residual is measured (a cylinder's surface normal at p).
+      const Vector3d d = p - cylinder->center;
+      const Vector3d radial_vector = d - cylinder->axis.dot(d) * cylinder->axis;
+      const double radial_norm = radial_vector.norm();
+      if (radial_norm < 1e-9) return false;
+      const Vector3d normal = radial_vector / radial_norm;
+      const double scale = std::sqrt(config_.cylinder_weight);
+      const double r_scaled = scale * r_cyl;
+      Row6d J = Row6d::Zero();
+      if (jacobians) {
+        J.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(index)]);
+        J.tail<3>() = normal.transpose() * R_T;
+        J *= scale;
+      }
+      ++effective;
+      if (relative) ++n_relative_cylinder;
+      cost += lossValue(r_scaled, delta_g);
+      if (jacobians) {
+        const double w = lossWeight(r_scaled, delta_g);
+        const Row6d wJ = w * J;
+        H_local.noalias() += wJ.transpose() * J;
+        b_local.noalias() += wJ.transpose() * r_scaled;
+      }
+      return true;
+    };
 
     // 1) correspondence: walk the multi-scale cascade from the finest map. The
     //    first map that yields a *usable* patch wins: a planar voxel (containing
@@ -221,30 +372,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     //    only model that is *geometrically* right for these points - and the
     //    radius bias is handled by the weight (see SolverConfig::cylinder_weight).
     if (use_cylinders_ && config_.cylinder_first) {
-      const Cylinder* cylinder = nullptr;
-      double r_cyl = 0.0;
-      if (cylinderResidual(p_W, &cylinder, &r_cyl)) {
-        const Vector3d d = p_W - cylinder->center;
-        const Vector3d normal = (d - cylinder->axis.dot(d) * cylinder->axis) /
-                                std::max(1e-9, r_cyl + cylinder->radius);
-        const double scale = std::sqrt(config_.cylinder_weight);
-        Row6d J_cyl = Row6d::Zero();
-        if (jacobians) {
-          J_cyl.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
-          J_cyl.tail<3>() = normal.transpose() * R_T;
-          J_cyl *= scale;
-        }
-        const double r_scaled = scale * r_cyl;
-        ++effective;
-        cost += lossValue(r_scaled, delta_g);
-        if (jacobians) {
-          const double w = lossWeight(r_scaled, delta_g);
-          const Row6d wJ = w * J_cyl;
-          H_local.noalias() += wJ.transpose() * J_cyl;
-          b_local.noalias() += wJ.transpose() * r_scaled;
-        }
-        continue;
-      }
+      if (useCylinder(i, p_W)) continue;
     }
 
     const Voxel* voxel = nullptr;
@@ -285,6 +413,12 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       break;
     }
     if (voxel == nullptr || map == nullptr) {
+      // 1b-pre) Per-point (k-NN) plane, when it is preferred over the voxel
+      //     plane: it is fitted to the actual target neighbourhood instead of to
+      //     the voxel's own points, which is exactly the regime a sparse scan
+      //     lives in (most of its points never resolve a pixel).
+      if (config_.point_plane_prefer && useKnnPlane()) continue;
+
       // 1b) Plane fallback: no map of the cascade resolved a pixel for this
       //     point, but the finest patch that contains it may still be a good
       //     local plane. n^T (p - c) is exact for a planar surface, so this adds
@@ -320,33 +454,14 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           }
         }
       }
-      // 1b-bis) Cylinder fallback when priority is off: use the pole geometry
+      // 1b-bis) k-NN plane as the *second* choice when the voxel plane is
+      //     preferred (or simply unavailable).
+      if (!config_.point_plane_prefer && useKnnPlane()) continue;
+
+      // 1c-bis) Cylinder fallback when priority is off: use the pole geometry
       //         only where the patch cascade found nothing.
       if (use_cylinders_ && !config_.cylinder_first) {
-        const Cylinder* cylinder = nullptr;
-        double r_cyl = 0.0;
-        if (cylinderResidual(p_W, &cylinder, &r_cyl)) {
-          const Vector3d d = p_W - cylinder->center;
-          Vector3d normal = (d - cylinder->axis.dot(d) * cylinder->axis) /
-                            std::max(1e-9, r_cyl + cylinder->radius);
-          const double scale = std::sqrt(config_.cylinder_weight);
-          Row6d J_cyl = Row6d::Zero();
-          if (jacobians) {
-            J_cyl.head<3>() = -(normal.transpose() * R_T * skew_source_[static_cast<size_t>(i)]);
-            J_cyl.tail<3>() = normal.transpose() * R_T;
-            J_cyl *= scale;
-          }
-          const double r_scaled = scale * r_cyl;
-          ++effective;
-          cost += lossValue(r_scaled, delta_g);
-          if (jacobians) {
-            const double w = lossWeight(r_scaled, delta_g);
-            const Row6d wJ = w * J_cyl;
-            H_local.noalias() += wJ.transpose() * J_cyl;
-            b_local.noalias() += wJ.transpose() * r_scaled;
-          }
-          continue;
-        }
+        if (useCylinder(i, p_W)) continue;
       }
 
       // 1c) Unstructured fallback: no planar patch at all. A 1-D voxel still
@@ -527,6 +642,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   }
   if (stats != nullptr) {
     stats->effective = effective;
+    stats->point_plane = n_point_plane;
+    stats->relative_cylinder = n_relative_cylinder;
     stats->intensity = n_intensity;
     stats->unmatched = unmatched;
   }
@@ -701,6 +818,8 @@ bool Solver::align(Isometry3d& T) {
   cost = linearize(T, &H, &b, &stats, penalize);
   result_.final_cost = cost;
   result_.effective_points = stats.effective;
+  result_.point_plane_points = stats.point_plane;
+  result_.relative_cylinder_points = stats.relative_cylinder;
   result_.intensity_points = stats.intensity;
   result_.correspondence_ratio =
       (n > 0) ? static_cast<double>(stats.effective) / static_cast<double>(n) : 0.0;

@@ -191,6 +191,28 @@ dragged down by the 0/8 cold start, where GICP-1m and GICP-3m do converge.
   against GICP/ICP/KISS-ICP is unchanged and conservative (the cylinder term only
   touches park/street/grove/industrial, all of which improve or stay neutral in
   the end-to-end table of `docs/REVIEW.md` §10.6).
+* **Per-point (k-NN) plane term (round 9, on by default)**: the points that the
+  voxel cascade leaves to the coarse fallback are now registered to a plane fitted
+  to the k nearest *target points* (GICP's model) instead of to the voxel's own
+  points. This is the term that was predicted to close the single-scan gap below
+  (0.65-2.4 mm vs GICP): measured at a 0.5 m / 5 deg prior over 3 seeds, park
+  2.38 -> 1.56 mm (single scan) and 1.71 -> 0.96 (submap), street 2.38 -> 1.33 /
+  0.92 -> 0.97, multi-building 1.69 -> 1.51 / 0.38 -> 0.31, industrial 1.92 -> 1.59
+  / 0.79 -> 0.63, grove 1.66 -> 1.21 / 1.12 -> 1.02 - **-26 % over the ten
+  structured rows, success counts unchanged**. The honest cost: the two degenerate
+  scenes (corridor, open field) do not improve and one open-field single-scan
+  success is lost at 3 seeds, because adding constraints along an unobservable
+  direction only re-rolls the answer (`docs/REVIEW.md` §11.4, §11.8). The rows
+  below are still the round-6 measurements; re-running the reference bench with
+  this default is the next step, and the direction it can only move is down.
+* **Source-side cylinders / 3D-3D association (round 9, on by default)**: the
+  cylinder residual no longer depends on the absolute fitted radius - a source
+  cylinder is associated 3D-3D with a target one and the residual uses their radius
+  *ratio*. Measured as a **wash** (-1 % over the same ten rows) because the
+  association fires for only 0.4-1.7 k points per alignment and the informative
+  (radial) direction is identical in both forms: the 5 mm radius bias was never the
+  bottleneck. Kept on as the more principled parameterisation; `use_source_cylinders
+  = false` restores the old form (`docs/REVIEW.md` §11.6).
 * **Yaw beyond +-12 deg** is not covered: a 30 deg sensor-yaw error still fails on
   park, street and industrial. Widening the sweep is linear in runtime.
 * Synthetic scenes with analytic ground truth, not KITTI/Newer College: it

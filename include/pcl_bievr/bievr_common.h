@@ -217,6 +217,12 @@ class NearestNeighborIndex {
   bool nearest(const Vector3d& query, double& sq_distance, Eigen::Index& index,
                double max_distance = std::numeric_limits<double>::infinity()) const;
 
+  /// The `k` nearest stored points within `max_distance`, sorted by distance
+  /// (nearest first). Returns how many were found (<= k). Used by the per-point
+  /// plane model, which needs a neighbourhood rather than a single point.
+  size_t nearestK(const Vector3d& query, int k, double max_distance, int64_t* out_indices,
+                  double* out_sq_distances = nullptr) const;
+
   /// Number of query points that have a neighbour closer than `max_distance`
   /// (i.e. the number of non-empty neighbourhoods, not the number of pairs).
   size_t countWithin(const Matrix3X& queries, double max_distance) const;
@@ -235,6 +241,8 @@ class NearestNeighborIndex {
 
   int buildRecursive(int begin, int end);
   void search(int node, const Vector3d& query, double& best_sq, int64_t& best_idx) const;
+  void searchK(int node, const Vector3d& query, int k, int& count, double& worst_sq,
+               int64_t* indices, double* sq) const;
 
   std::vector<Node> nodes_;
   std::vector<uint32_t> indices_;
