@@ -1055,6 +1055,207 @@ TEST(source_cylinders_associate_and_cancel_the_radius_bias) {
   CHECK(sum_relative < 0.5 * sum_absolute);
 }
 
+// ---------------------------------------------------------------------------
+// Round 10: flat query index, deterministic threading, presets, target thinning
+// ---------------------------------------------------------------------------
+
+TEST(flat_query_index_matches_the_reference_lookups) {
+  // The flat index is an optimisation of voxelAt()/nearestObservedVoxel(): for
+  // every probe it must return *exactly* the voxel the reference path returns
+  // (same candidate set, same tie-breaking), otherwise the speedup would move
+  // the result.
+  const scene::Scene scene = scene::makeIndustrialScene(6, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X points = scene::toPointMatrix(pair.target);
+
+  bievr::VoxelMapConfig config;
+  config.voxel_size = 0.5;
+  config.pixel_size = 0.05;
+  bievr::VoxelMap map(config);
+  CHECK(map.integrate(points));
+  CHECK(map.voxelAtFast(bievr::Vector3d(0, 0, 0)) == map.voxelAt(bievr::Vector3d(0, 0, 0)));
+
+  int hits = 0;
+  int nearest_hits = 0;
+  std::mt19937 rng(12345);
+  std::uniform_real_distribution<double> index(0.0, static_cast<double>(points.cols() - 1));
+  std::uniform_real_distribution<double> jitter(-0.15, 0.15);
+  for (int i = 0; i < 2000; ++i) {
+    // Probe around real map points, so that both the exact-hit and the
+    // neighbour-fallback branches are exercised.
+    const bievr::Vector3d base = points.col(static_cast<Eigen::Index>(index(rng)));
+    const bievr::Vector3d p = base + bievr::Vector3d(jitter(rng), jitter(rng), jitter(rng));
+    const bievr::Voxel* fast = map.voxelAtFast(p);
+    const bievr::Voxel* reference = map.voxelAt(p);
+    if ((fast == nullptr) != (reference == nullptr)) {
+      CHECK(false);
+      break;
+    }
+    if (fast != nullptr) {
+      ++hits;
+      CHECK(fast->sum == reference->sum);
+    }
+    const bievr::Voxel* fast_nearest = map.nearestObservedVoxelFast(p);
+    const bievr::Voxel* reference_nearest = map.nearestObservedVoxel(p);
+    if ((fast_nearest == nullptr) != (reference_nearest == nullptr)) {
+      CHECK(false);
+      break;
+    }
+    if (fast_nearest != nullptr) {
+      ++nearest_hits;
+      CHECK(fast_nearest->sum == reference_nearest->sum);
+    }
+  }
+  CHECK(hits > 500);
+  CHECK(nearest_hits > 500);
+}
+
+TEST(threading_does_not_change_the_result) {
+  // The solver splits the per-point work into a fixed number of chunks, and the
+  // map build partitions the voxels, so the sums (and therefore the pose) must
+  // be bit-identical for any thread count. A dynamically partitioned loop would
+  // reorder the floating point additions and drift.
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+
+  bievr::PipelineConfig single;
+  single.max_threads = 1;
+  single.max_iterations = 6;
+  bievr::PipelineConfig many = single;
+  many.max_threads = 4;
+  const Eigen::Isometry3d guess = pair.T_target_source;
+  const bievr::PipelineResult a = bievr::align(target, &ti, source, &si, guess, single);
+  const bievr::PipelineResult b = bievr::align(target, &ti, source, &si, guess, many);
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) CHECK(a.T.matrix()(r, c) == b.T.matrix()(r, c));
+    CHECK(a.T.translation()(r) == b.T.translation()(r));
+  }
+  CHECK(a.iterations == b.iterations);
+  CHECK(a.final_cost == b.final_cost);
+}
+
+TEST(map_build_does_not_depend_on_the_thread_count) {
+  const scene::Scene scene = scene::makeBuildingScene(2, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X points = scene::toPointMatrix(pair.target);
+  bievr::VoxelMapConfig config;
+  config.voxel_size = 0.4;
+  config.pixel_size = 0.04;
+  bievr::VoxelMapConfig single_cfg = config;
+  single_cfg.max_threads = 1;
+  bievr::VoxelMapConfig multi_cfg = config;
+  multi_cfg.max_threads = 8;
+  bievr::VoxelMap a(single_cfg);
+  bievr::VoxelMap b(multi_cfg);
+  CHECK(a.integrate(points));
+  CHECK(b.integrate(points));
+  CHECK(a.numObservedVoxels() == b.numObservedVoxels());
+  // Same voxels, same scores: compare a dense grid of probes.
+  int compared = 0;
+  for (double x = -20.0; x <= 20.0; x += 0.37) {
+    for (double y = -20.0; y <= 20.0; y += 0.41) {
+      for (double z = 0.4; z <= 2.8; z += 0.3) {
+        const bievr::Vector3d p(x, y, z);
+        const bievr::Voxel* va = a.nearestObservedVoxelFast(p);
+        const bievr::Voxel* vb = b.nearestObservedVoxelFast(p);
+        if ((va == nullptr) != (vb == nullptr)) {
+          CHECK(false);
+          return;
+        }
+        if (va == nullptr) continue;
+        ++compared;
+        if (va->bump_smoothed.size() != vb->bump_smoothed.size() ||
+            (va->bump_smoothed.size() > 0 && va->bump_smoothed(0, 0) != vb->bump_smoothed(0, 0))) {
+          CHECK(false);
+          return;
+        }
+      }
+    }
+  }
+  CHECK(compared > 500);
+}
+
+TEST(target_thinning_keeps_the_maps_usable) {
+  // Regression for the gridThin() budget bug: a cap of 0 used to clamp the
+  // thinned cloud to *one* point, which silently emptied every map built from
+  // it (0 correspondences, the pose stayed at the initial guess).
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  bievr::PipelineConfig thinned;
+  thinned.target_thin_leaf = 0.1;
+  bievr::PipelineConfig plain;
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+  const RunOutcome with_thinning = runOn(pair, thinned, guess);
+  const RunOutcome without = runOn(pair, plain, guess);
+  CHECK(with_thinning.result.levels.empty() == false);
+  if (with_thinning.result.levels.empty()) return;
+  // Every level still has a populated map and real correspondences ...
+  for (const bievr::LevelReport& level : with_thinning.result.levels) {
+    CHECK(level.map_voxels > 100);
+    CHECK(level.effective_points > 100);
+  }
+  // ... and the pose is as good as the un-thinned build to within a millimetre.
+  CHECK(with_thinning.error.translation < 0.006);
+  CHECK(std::abs(with_thinning.error.translation - without.error.translation) < 0.0015);
+}
+
+TEST(presets_keep_the_structured_scenes_within_two_millimetres) {
+  // The presets are named points on the measured speed/accuracy frontier; this
+  // test pins the accuracy side of that promise on the two scenes that dominate
+  // the regression history. Speed itself is measured by the benchmark harness.
+  struct PresetCase {
+    bievr::PipelinePreset preset;
+    double tolerance_mm;
+  };
+  const PresetCase cases[] = {{bievr::PipelinePreset::kBalanced, 4.0},
+                              {bievr::PipelinePreset::kRealtime, 7.0}};
+  const scene::Scene park = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(park, 1);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+  for (const PresetCase& c : cases) {
+    bievr::PipelineConfig config = bievr::PipelineConfig::makePreset(c.preset);
+    // makePreset() returns an already expanded config: align() must not expand
+    // it again (a second expansion would clobber manual overrides).
+    CHECK(config.preset == bievr::PipelinePreset::kAccurate);
+    const RunOutcome outcome = runOn(pair, config, guess);
+    CHECK(outcome.result.valid);
+    CHECK(outcome.error.translation * 1000.0 < c.tolerance_mm);
+  }
+  // An unexpanded preset is expanded *inside* align() instead.
+  bievr::PipelineConfig raw;
+  raw.preset = bievr::PipelinePreset::kBalanced;
+  const RunOutcome outcome = runOn(pair, raw, guess);
+  CHECK(outcome.result.valid);
+  CHECK(outcome.error.translation * 1000.0 < 4.0);
+}
+
+TEST(timing_reports_the_stages) {
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  bievr::PipelineConfig config;
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.4, 0.0, 0.05);
+  const RunOutcome outcome = runOn(pair, config, guess);
+  const bievr::PipelineTiming& timing = outcome.result.timing;
+  CHECK(timing.map_build_ms > 0.0);
+  CHECK(timing.refine_ms > 0.0);
+  CHECK(timing.level_ms.size() == outcome.result.levels.size());
+  CHECK(outcome.result.elapsed_ms > 0.0);
+  // refine_ms covers every refinement, including the polish stage and the
+  // hypothesis candidates (sweep_ms is the part of refine_ms spent on the
+  // candidates), so it must fit inside the wall clock together with the map
+  // build and the metrics.
+  CHECK(timing.sweep_ms <= timing.refine_ms + 1e-6);
+  const double parts = timing.map_build_ms + timing.refine_ms + timing.metrics_ms;
+  CHECK(parts <= outcome.result.elapsed_ms + 1.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

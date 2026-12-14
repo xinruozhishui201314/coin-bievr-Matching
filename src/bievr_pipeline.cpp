@@ -11,6 +11,43 @@
 #include <unordered_map>
 
 namespace bievr {
+void PipelineConfig::expandPreset() {
+  // Each value below is measured (docs/REVIEW.md 12) - the presets are named
+  // points on the measured speed/accuracy frontier, not guesses.
+  if (preset == PipelinePreset::kBalanced) {
+    num_levels = 3;
+    max_source_points = 20000;
+    max_iterations = 12;
+    polish_iterations = 8;
+    max_hypotheses = 1;
+    compute_fitness_metrics = false;
+    smooth_radius = 1;
+    target_thin_leaf = voxel_size * 0.4;
+  } else if (preset == PipelinePreset::kRealtime) {
+    num_levels = 3;
+    max_source_points = 6000;
+    max_iterations = 8;
+    polish_iterations = 5;
+    polish_loss_delta = 0.02;
+    search_iterations = 5;
+    max_hypotheses = 1;
+    compute_fitness_metrics = false;
+    smooth_radius = 1;
+    target_thin_leaf = voxel_size * 0.4;
+    // The k-NN plane and cylinder terms stay ON: dropping them to save ~25 ms
+    // pushed the street facade scene 19.6 mm off (a valid-looking local minimum),
+    // they are the difference between 2.6 mm and a wrong answer.
+  }
+  preset = PipelinePreset::kAccurate;  // expanded: align() must not re-apply
+}
+
+PipelineConfig PipelineConfig::makePreset(PipelinePreset which) {
+  PipelineConfig config;
+  config.preset = which;
+  config.expandPreset();
+  return config;
+}
+
 
 namespace {
 
@@ -77,7 +114,10 @@ void gridThin(const Matrix3X& in, const std::vector<double>* in_intensity, doubl
   std::sort(keys.begin(), keys.end());  // deterministic order
 
   const int64_t available = static_cast<int64_t>(keys.size());
-  const int64_t limit = std::max<int64_t>(1, std::min<int64_t>(available, max_points));
+  // `max_points <= 0` means "no cap" (the same convention as
+  // SolverConfig::max_source_points). A cap of 0 used to clamp to a single point,
+  // which silently emptied every map built from this cloud.
+  const int64_t limit = (max_points <= 0 || max_points > available) ? available : max_points;
   out.resize(3, limit);
   if (out_intensity != nullptr) out_intensity->resize(static_cast<size_t>(limit));
   for (int64_t k = 0; k < limit; ++k) {
@@ -110,7 +150,7 @@ bool hasValidIntensity(const std::vector<double>& values) {
 
 PipelineResult align(const Matrix3X& target, const std::vector<double>* target_intensity,
                      const Matrix3X& source, const std::vector<double>* source_intensity,
-                     const Isometry3d& initial_guess, const PipelineConfig& config) {
+                     const Isometry3d& initial_guess, PipelineConfig config) {
   const auto t_start = std::chrono::steady_clock::now();
   PipelineResult result;
   result.T = initial_guess;
@@ -139,6 +179,8 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     normalizeIntensityRobust(source_values);
   }
   result.intensity_used = use_intensity;
+
+  if (config.preset != PipelinePreset::kAccurate) config.expandPreset();
 
   // ------------------------------------------------------------------- levels
   const double scale = std::max(1.0, config.level_scale);
@@ -171,6 +213,27 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     std::vector<double> intensity;
   };
 
+  PipelineTiming timing;
+  const auto clock_now = [] { return std::chrono::steady_clock::now(); };
+  const auto ms_since = [](const std::chrono::steady_clock::time_point& t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  };
+  const auto map_build_start = clock_now();
+  // The maps may be built from a thinner cloud than the one the caller passed
+  // (PipelineConfig::target_thin_leaf). The cylinders, the k-NN plane index and
+  // the metrics always use the full cloud - they need detail the patches do not.
+  Matrix3X map_target = target;
+  std::vector<double> map_target_values = target_values;
+  if (config.target_thin_leaf > 0.0) {
+    Matrix3X thinned;
+    std::vector<double> thinned_values;
+    gridThin(target, use_intensity ? &target_values : nullptr, config.target_thin_leaf, 0, thinned,
+             use_intensity ? &thinned_values : nullptr);
+    if (thinned.cols() > 0) {
+      map_target = std::move(thinned);
+      map_target_values = std::move(thinned_values);
+    }
+  }
   std::vector<std::unique_ptr<Level>> levels(static_cast<size_t>(num_levels));
   for (int l = num_levels - 1; l >= 0; --l) {  // coarse -> fine
     const double voxel = config.voxel_size * std::pow(scale, l);
@@ -187,14 +250,30 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     map_config.min_inplane_ratio = config.min_inplane_ratio;
     map_config.smooth_radius = std::max(1, config.smooth_radius);
     map_config.use_intensity = use_intensity;
+    map_config.max_threads = config.max_threads;
 
     levels[static_cast<size_t>(l)] = std::make_unique<Level>(voxel, pixel, delta, map_config);
     Level& level = *levels[static_cast<size_t>(l)];
-    level.map.integrate(target, use_intensity ? &target_values : nullptr);
+    if (l == 0) {
+      level.map.integrate(map_target, use_intensity ? &map_target_values : nullptr);
+    } else {
+      // Coarse levels need far fewer points per voxel to fit the same patch, so
+      // the thinning leaf follows the voxel size: 0.1 / 0.2 / 0.4 m for
+      // 0.25 / 0.5 / 1.0 m voxels. Thinning the already-thinned cloud keeps the
+      // extra cost at a couple of milliseconds.
+      Matrix3X level_target;
+      std::vector<double> level_values;
+      gridThin(map_target, use_intensity ? &map_target_values : nullptr,
+               config.target_thin_leaf * std::pow(scale, l), 0, level_target,
+               use_intensity ? &level_values : nullptr);
+      level.map.integrate(level_target, use_intensity ? &level_values : nullptr);
+    }
     gridThin(source, use_intensity ? &source_values : nullptr, voxel * config.source_leaf_scale,
              config.max_source_points, level.source,
              use_intensity ? &level.intensity : nullptr);
   }
+
+  timing.map_build_ms = ms_since(map_build_start);
 
   // ---------------------------------------------------------------- cylinders
   // Poles, trunks and pipes are extracted from the *target* cloud once, before
@@ -252,6 +331,9 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
                          std::chrono::steady_clock::now() - start).count();
   }
   const PointPlaneIndex* point_plane_ptr = point_planes.empty() ? nullptr : &point_planes;
+  timing.cylinders_ms = cylinder_ms;
+  timing.source_cylinders_ms = source_cylinder_ms;
+  timing.point_planes_ms = point_plane_ms;
 
   // Every Solver that sees source points must get *all* the shared models. The
   // polish stage used to be constructed without them, which silently dropped the
@@ -267,6 +349,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   // ------------------------------------------------------------ solver config
   const auto make_solver_config = [&](const Level& level, int level_index, int max_iterations) {
     SolverConfig cfg;
+    cfg.max_threads = config.max_threads;
     cfg.loss = config.loss;
     cfg.huber_delta = level.delta;
     cfg.huber_delta_intensity = level.delta;
@@ -319,6 +402,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   const Level& coarse_level = *levels[static_cast<size_t>(coarse)];
 
   const auto refine = [&](const Isometry3d& start) {
+    const auto refine_start = clock_now();
     Refined out;
     Isometry3d T = start;
     out.reports.resize(static_cast<size_t>(num_levels));
@@ -352,7 +436,12 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
                                       config.cylinder_binding);
       }
       solver.setSourceCylinders(source_cylinder_ptr, source_cylinder_ptr != nullptr ? &binding : nullptr);
+      const auto solve_start = clock_now();
       solver.align(T);
+      if (timing.level_ms.size() < static_cast<size_t>(num_levels)) {
+        timing.level_ms.assign(static_cast<size_t>(num_levels), 0.0);
+      }
+      timing.level_ms[static_cast<size_t>(l)] += ms_since(solve_start);
       out.last = solver.result();
       LevelReport report;
       report.level = l;
@@ -376,6 +465,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     // the last 1-2 mm live. The *reported* cost always stays on the pyramid's own
     // threshold, because that is the quantity `better()` ranks hypotheses by;
     // mixing thresholds in that comparison silently picks the wrong candidate.
+    const auto polish_start = clock_now();
     if (config.polish_loss_delta > 0.0 && num_levels > 0) {
       Level& fine = *levels[0];
       if (fine.source.cols() > 0 && out.last.valid) {
@@ -440,7 +530,9 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
         }
       }
     }
+    timing.polish_ms += ms_since(polish_start);
     out.pose = T;
+    timing.refine_ms += ms_since(refine_start);
     return out;
   };
 
@@ -453,6 +545,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
 
   // Phase 0: the direct solve from the caller's initial guess.
   Refined best = refine(initial_guess);
+  timing.num_refinements = 1;
   int used_hypotheses = 1;
   int best_hypothesis = 0;
   std::vector<double> hypothesis_costs(1, best.last.final_cost);
@@ -518,9 +611,12 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
           order.size(), static_cast<size_t>(std::max(1, config.max_hypotheses)));
       for (size_t rank = 0; rank < refine_count; ++rank) {
         const size_t k = order[rank];
+        const auto candidate_start = clock_now();
         Refined candidate = refine(candidates[k]);
+        timing.sweep_ms += ms_since(candidate_start);
         hypothesis_costs.push_back(candidate_costs[k]);
         ++used_hypotheses;
+        ++timing.num_refinements;
         // A sweep candidate has to beat the direct solve by a margin: on a
         // well-conditioned scene the two land in the same basin and picking the
         // marginally cheaper cost would only add noise to an already good pose.
@@ -597,6 +693,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
                  result.correspondence_ratio >= config.min_correspondence_ratio;
 
   // ---------------------------------------------------------------- metrics
+  const auto metrics_start = clock_now();
   if (config.compute_fitness_metrics && source.cols() > 0) {
     Matrix3X metric_target;
     if (target.cols() > config.max_metric_target_points) {
@@ -627,6 +724,8 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     }
   }
 
+  timing.metrics_ms = ms_since(metrics_start);
+  result.timing = timing;
   result.elapsed_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
           .count();

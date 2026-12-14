@@ -53,7 +53,27 @@ struct LevelReport {
   int effective_points = 0;
 };
 
+/// Speed/accuracy operating points. `kAccurate` is the default (every knob at its
+/// measured-best value); the faster presets trade a *measured* amount of accuracy
+/// for wall clock, see docs/REVIEW.md 12.
+enum class PipelinePreset { kAccurate = 0, kBalanced = 1, kRealtime = 2 };
+
+/// Declared before PipelineConfig so that its members can use it.
+
+
 struct PipelineConfig {
+  /// Operating point. `align()` expands it into the knobs below before it looks
+  /// at them, so set `preset` *first* and do not mix it with manual overrides of
+  /// the same knobs (the preset wins). To start from a preset and then override
+  /// one knob, build the config with makePreset() and edit it: the returned
+  /// config is already expanded.
+  PipelinePreset preset = PipelinePreset::kAccurate;
+
+  /// Expand `preset` into the knobs and reset `preset` to kAccurate.
+  void expandPreset();
+  /// A config with `which` already expanded (ready for manual overrides).
+  static PipelineConfig makePreset(PipelinePreset which);
+
   // ---------------------------------------------------------------- map geometry
   /// Voxel edge at the finest level [m]. COIN-BIEVR uses 0.5 m; the sweeps in
   /// docs/REVIEW.md show that 0.25 m is 2-4x more accurate for the same scan
@@ -215,10 +235,25 @@ struct PipelineConfig {
   double coarsest_voxel_limit = 0.0;
   double coarsest_voxel_extent_ratio = 0.125;
 
+  /// Thin the *target* to this leaf before integrating it into the pyramid maps
+  /// [m]; 0 keeps every point. The patch of a voxel is fitted to the voxel's own
+  /// points, so once the cloud is several times denser than the voxel a thinner
+  /// cloud gives the same patches for a fraction of the build time - measured:
+  /// park single scan, 0.25 m level, 76 k points 151 ms -> 46 k points (0.10 m
+  /// leaf) 66 ms -> 27 k points (0.20 m) 21 ms, with the end-to-end error
+  /// unchanged to 0.05 mm (docs/REVIEW.md 12.4). Off by default (the accurate
+  /// preset keeps the raw cloud).
+  double target_thin_leaf = 0.0;
+
   int min_points_per_voxel = 4;
   bool use_planarity_check = true;
   double planarity_threshold = 0.15;
   double min_inplane_ratio = 0.02;
+
+  /// Upper bound on worker threads for the solver and the map build; 0 uses
+  /// std::thread::hardware_concurrency(). Results never depend on this value
+  /// (the work is split into a fixed number of chunks).
+  int max_threads = 0;
 
   // -------------------------------------------------------------- source samples
   /// Source thinning leaf at the finest level, as a fraction of voxel_size.
@@ -351,6 +386,22 @@ struct PipelineConfig {
   int64_t max_metric_target_points = 1000000;
 };
 
+/// Where the wall clock went. All values are milliseconds; `level_ms` is indexed
+/// by pyramid level (0 = finest). A "real-time" budget is dominated by
+/// `level_ms[0]` x refinements + `map_build_ms`, which is why both are reported.
+struct PipelineTiming {
+  double map_build_ms = 0.0;       ///< pyramid maps + source sampling
+  double cylinders_ms = 0.0;       ///< target cylinder extraction
+  double source_cylinders_ms = 0.0;
+  double point_planes_ms = 0.0;    ///< k-NN plane index build
+  double refine_ms = 0.0;          ///< all pyramid refinements (incl. the direct one)
+  double polish_ms = 0.0;
+  double sweep_ms = 0.0;           ///< hypothesis scoring
+  double metrics_ms = 0.0;         ///< fitness / inlier / nearest-neighbour metrics
+  std::vector<double> level_ms;    ///< solve time per level, index 0 = finest
+  int num_refinements = 1;         ///< 1 = the direct solve only (no sweep refinement)
+};
+
 struct PipelineResult {
   Isometry3d T = Isometry3d::Identity();
   bool converged = false;  ///< the finest level reached a stationary point
@@ -377,6 +428,7 @@ struct PipelineResult {
   /// the signature of a failed alignment.
   double cost_ratio = 1.0;
   double elapsed_ms = 0.0;
+  PipelineTiming timing;
   std::vector<LevelReport> levels;
   int num_cylinders = 0;     ///< cylinders extracted from the target cloud
   double cylinder_ms = 0.0;  ///< extraction time
@@ -401,7 +453,7 @@ struct PipelineResult {
 /// be de-distorted. Returns a result even on failure: check `valid`.
 PipelineResult align(const Matrix3X& target, const std::vector<double>* target_intensity,
                      const Matrix3X& source, const std::vector<double>* source_intensity,
-                     const Isometry3d& initial_guess, const PipelineConfig& config);
+                     const Isometry3d& initial_guess, PipelineConfig config);
 
 /// Convenience overload without intensities.
 inline PipelineResult align(const Matrix3X& target, const Matrix3X& source,

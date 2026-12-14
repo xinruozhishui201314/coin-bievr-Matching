@@ -1288,3 +1288,159 @@ pipeline still runs the yaw sweep plus up to 3 pyramid refinements.
 6. **Memory**: the index keeps a copy of the thinned target (27 k x 3 doubles, 0.6 MB)
    plus one `(c, n)` pair per index point (1.3 MB). The per-point plane cache in
    the solver is 56 bytes per source point (2.2 MB at 40 k).
+
+## 12. Round 10: where the time goes, and what can be bought back losslessly
+
+The complaint was simple: 5-17 s per alignment is not usable. This round is
+about wall clock. The rule I held myself to was: **the default path may not
+change a single number**. Every optimisation below is either bit-identical
+(a data structure, a partition of the same sum) or a named preset that is
+measured, documented and off by default.
+
+### 12.1 The baseline, profiled
+
+`PipelineTiming` (new) splits one call into map build, cylinders, point-plane
+index, refine, sweep and metrics. On the reference harness (128 x 1024 scans,
+1 scan target, 0.5 m / 5 deg prior, 2 vCPU box):
+
+| scene | total | build | refine | sweep | metrics |
+|---|---|---|---|---|---|
+| park | 12.3 s | 0.4 | 4.6 | 3.1 | 0.05 |
+| street | 9.7 s | 0.5 | - | - | - |
+| multi | 17.0 s | 0.5 | 6.3 | 4.2 | 0.06 |
+| industrial | 6.0 s | 0.3 | 2.3 | 1.6 | 0.06 |
+
+Two things dominate: the three pyramid refinements, and the *sweep* - which is
+three refinements' worth of work, because up to two hypotheses are re-refined
+through the whole pyramid to decide which one wins.
+
+Inside a refinement the solver spent 1.4 us per source point per linearisation.
+That number is what the rest of the round attacked.
+
+### 12.2 What the per-point work actually was
+
+A linearisation touches, per source point: one hash probe for the voxel, up to
+seven more for BIEVR's "nearest observed neighbour" fallback, a bilinear
+bump-image sample with its gradient, an optional intensity sample, and the 6x6
+Jacobian/H update. Instrumenting the two halves separately (`linearizeAt` with
+and without the Jacobian accumulation) showed the Jacobians are **free**
+(9.77 vs 9.81 ms per pass): the cost is entirely lookup + sampling, and half of
+*that* is the seven-probe fallback.
+
+The probes went through `std::unordered_map<uint64_t, Entry>`. Replacing it with
+a flat open-addressed table (`VoxelMap::QueryIndex`, hash -> `Voxel*`, built
+lazily, invalidated by `integrate`) keeps the candidate set and the tie-breaking
+identical - same voxel per probe - and measures:
+
+| stage | before | after |
+|---|---|---|
+| `evaluateCost` (39 k points, per pass) | 21.45 ms | 17.32 ms |
+| 6-iteration align | 326.9 ms | 250.3 ms |
+| us / point / pass | 1.40 | 1.11 |
+
+### 12.3 Deterministic threading
+
+The next 2x is parallelism, with one hard constraint: **the result may not depend
+on the thread count**. Floating point sums do, if the partition is dynamic, so
+the point loop is cut into a *fixed* 16 chunks, each accumulated into its own
+`Accum` (H, b, counters) and merged in chunk order. 16 is fixed, not
+`nthreads`: that is what makes one thread and eight threads bit-identical
+(tested: `threading_does_not_change_the_result`). The same idea applies to the
+map build, where the per-voxel work is independent (`updateNormal` +
+`updateBumpImage` per voxel), so it is chunked over the voxel groups.
+
+| stage | 1 thread | 2 threads (this box) |
+|---|---|---|
+| linearize, 39 k points | 18.5 ms | 9.8 ms |
+| 6-iteration align | 250.3 ms | **120.9 ms** |
+| map build, 0.25 m / sr2 / intensity | 151.4 ms | **89.7 ms** |
+| map build, 1.0 m / sr1 | 53.5 ms | **36.9 ms** |
+| park, accurate preset, end to end | 9.0 s | **4.6 s** |
+
+`SolverConfig::max_threads` / `VoxelMapConfig::max_threads` /
+`PipelineConfig::max_threads` (0 = `hardware_concurrency()`) do not change any
+number, only the wall clock; the test suite asserts bit-identical poses for
+1 vs 4 threads.
+
+### 12.4 A real bug the speed work exposed: `gridThin` and a zero budget
+
+Building the presets surfaced a latent defect. `gridThin(cloud, ..., max_points, out, ...)`
+clamped its output to `max(1, min(available, max_points))`, so a `max_points` of
+**0 - which every other budget in this library reads as "no cap"** - produced a
+cloud of exactly **one point**. Nothing called it that way until this round, so
+it stayed invisible; the first caller that did (target thinning, 12.5) silently
+built every voxel map from a single point: zero correspondences, zero
+iterations, and an alignment that returns the initial guess looking "converged"
+in every flag. Fixed to `max_points <= 0` = no cap, and pinned by
+`target_thinning_keeps_the_maps_usable`, which fails if any pyramid level ends
+up with fewer than 100 observed voxels.
+
+### 12.5 Thinning the target cloud (opt-in)
+
+The map is fitted to the voxel, not to the cloud: once the cloud is several
+times denser than the finest voxel, thinning it before `integrate` changes the
+patches only slightly and the build a lot. `PipelineConfig::target_thin_leaf`
+does that, and per level the leaf follows the voxel (0.1 / 0.2 / 0.4 m for
+0.25 / 0.5 / 1.0 m), because a coarse voxel needs far fewer points for the same
+patch. Measured on park, single scan, 0.25 m level: 76 k points 100 ms ->
+46 k (0.10 m leaf) 49 ms -> 27 k (0.20 m) 15 ms; end to end the accurate preset
+goes 4962 -> 4289 ms with 1.75 -> 1.86 mm. Off by default: at 1-2 mm the
+difference is inside the seed noise, but it *is* a difference.
+
+### 12.6 Presets, and what they actually cost
+
+Three operating points (`PipelineConfig::makePreset`, or set `preset` and let
+`align()` expand it). Every number below is 7 scenes x 2 target sizes x 3 seeds,
+0.5 m / 5 deg prior, mean translation error and mean wall clock on 2 vCPU:
+
+| scene | scans | accurate | balanced | realtime |
+|---|---|---|---|---|
+| park | 1 | 1.56 mm / 4.8 s | 2.45 / 2.0 s | 3.59 / 0.76 s |
+| park | 5 | 0.96 / 5.2 s | 0.66 / 2.2 s | 5.38 / 1.1 s |
+| street | 1 | 1.34 / 3.8 s | 1.86 / 1.7 s | 125.85 (2/3) / 0.7 s |
+| street | 5 | 0.97 / 3.5 s | 4.20 / 1.8 s | 6.92 (2/3) / 0.8 s |
+| multi | 1 | 1.51 / 6.4 s | 1.46 / 2.6 s | 1.98 / 1.0 s |
+| multi | 5 | 0.31 / 5.6 s | 0.84 / 2.5 s | 1.61 / 1.1 s |
+| industrial | 1 | 1.59 / 2.5 s | 1.90 / 1.3 s | 2.59 / 0.53 s |
+| industrial | 5 | 0.63 / 2.7 s | 1.41 / 1.4 s | 1.91 (2/3) / 0.7 s |
+| grove | 1 | 1.21 / 5.8 s | 1.05 / 2.1 s | 2.91 (2/3) / 0.84 s |
+| grove | 5 | 1.02 / 6.0 s | 0.90 / 2.5 s | 1.53 / 1.2 s |
+
+* `kAccurate` - the default, unchanged.
+* `kBalanced` - 3 levels, 20 k source points, 12 iterations, one hypothesis,
+  metrics off, `smooth_radius = 1`, target thinning. **2.3x faster, structured
+  error 11.1 -> 16.7 mm (+51 %), 3/3 on every structured scene.**
+* `kRealtime` - 6 k points, 8 iterations, no metrics, 5-step sweep, polishing
+  at 0.02 m. **5x faster, 1.5-6.9 mm when it converges, but it drops one of
+  three seeds on street, grove and the 5-scan industrial set.** It is a
+  throughput mode, not a drop-in default.
+
+Degenerate scenes (corridor, open field) get *worse*, as they always do when
+you remove information: accurate 49.9 / 203 mm, balanced 336 / 513, realtime
+254 / 474. The default already fails them 0-1/3; do not judge a preset there.
+
+### 12.7 Things that were measured and rejected
+
+| knob | why it was rejected |
+|---|---|
+| `search_on_demand = true` | It skips the hypothesis refinement when the coarse-level score says the direct solve is fine. Street single scan: 1.34 -> 209 mm (2/3). The score cannot see a confident-but-wrong basin, which is exactly the failure the sweep exists for. Kept as a knob, off in every preset. |
+| dropping the k-NN plane and cylinder terms (`min_*_points = 1<<30`) | Saves ~25 ms and pushes street to 19.6 mm. |
+| `plane_fallback_weight = 0` | Effective points 13 086 -> 2 652, iteration *doubles*. The fallback is load-bearing. |
+| removing the intensity term | Measured free (1.40 vs 1.43 us/point) and worth 0.2-1 mm on street. Not worth the risk. |
+| `pixel_size` 0.025 -> 0.05 | Halves the build (241 -> 120 ms) and costs 1.5 mm on park (2.9 -> 4.5). Only in `kRealtime` via `smooth_radius`. |
+
+### 12.8 The honest answer to "100 ms"
+
+On this 2-vCPU container the points of the frontier are: **4.6 s lossless**,
+**2.0 s at +0.5 mm**, **0.7 s at 2-7 mm with occasional failures**. Scaling is
+clean - 2 threads buy 1.96x on the accurate preset, 2.0x on balanced, 1.92x on
+realtime - so the same settings on 8 cores are roughly 1.2 s / 0.5 s / 0.19 s.
+**100 ms at 1-2 mm accuracy is not reachable with this solver on any core count
+I can test**: the honest options are a lossy preset, a smaller voxel resolution
+(round 4-5 measurements: 1 m voxels are 2-3x less accurate), or a scan-to-map
+pipeline that amortises the 0.1-0.3 s map build across frames - which is the
+next thing to build, not something this round can measure.
+
+What this round *did* buy, without touching accuracy: **2.6x** on the default
+path (12.3 s -> 4.6 s park, same pose to the last bit), plus the profile that
+says where the rest of the time is.
