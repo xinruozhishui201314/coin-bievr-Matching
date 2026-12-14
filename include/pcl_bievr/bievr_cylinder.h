@@ -123,6 +123,51 @@ struct CylinderConfig {
   bool horizontal_pipes = false;
 };
 
+/// Association of a *source* cloud to its own cylinders, and of those cylinders to
+/// the target's. This is what makes the residual independent of the absolute
+/// radius, which the extraction systematically underestimates by ~5 % (a
+/// one-sided arc plus range noise moves the fitted curvature inward, measured
+/// -5.4 mm on a 12-20 cm pole).
+///
+/// Instead of pushing a source point onto the *target* cylinder's surface
+/// (rho_t = r_t, so a 5 % small r_t biases the pose by 5 % of the radius), the
+/// point keeps its *own* relative position on its *own* cylinder:
+///
+///   rho_t(T p) = (r_t / r_s) * rho_s(p)
+///
+/// The ratio r_t / r_s is ~1 for two fits of the same pole, so a common radial
+/// bias cancels exactly - the term becomes scale free in the radius, and only
+/// the *axis line* (a direction + an offset, no radius at all) has to be matched.
+struct SourceCylinderBinding {
+  std::vector<int> cylinder_of_point;   ///< per source point: index into the source cylinders, -1 = none
+  std::vector<double> radial_distance;  ///< per source point: distance to its own axis [m]
+  std::vector<int> target_of_cylinder;  ///< per source cylinder: index into the target cylinders, -1 = no match
+};
+
+struct CylinderBindingConfig {
+  /// A source point belongs to a source cylinder within this radial gate [m].
+  double gate = 0.15;
+  /// Axial margin: points up to this far beyond [t_min, t_max] still count [m].
+  double axial_margin = 0.2;
+  /// Two cylinders are the same object only if their axes are within this angle
+  /// [deg]. A leaning trunk seen from two viewpoints moves more than this.
+  double max_axis_angle_deg = 15.0;
+  /// ... and their axis *lines* closer than this [m].
+  double max_line_distance = 0.4;
+  /// ... and their radii within this factor (generous: the two fits see
+  /// different arcs, and the ratio is applied to each point individually).
+  double min_radius_ratio = 0.7;
+  double max_radius_ratio = 1.4;
+};
+
+/// Binds `source` (the cloud the solver will use, in the source frame) to
+/// `source_cylinders` (in the same frame) and associates every source cylinder
+/// with the target cylinder that best explains it at pose `T` (source -> target).
+SourceCylinderBinding bindSourceCylinders(const Matrix3X& source,
+                                          const std::vector<Cylinder>& source_cylinders,
+                                          const std::vector<Cylinder>& target_cylinders,
+                                          const Isometry3d& T, const CylinderBindingConfig& config);
+
 /// Extracts validated cylinders from a cloud. Deterministic; O(n) in the number
 /// of points for fixed slab thickness / cell size.
 std::vector<Cylinder> extractCylinders(const Matrix3X& points, const CylinderConfig& config);

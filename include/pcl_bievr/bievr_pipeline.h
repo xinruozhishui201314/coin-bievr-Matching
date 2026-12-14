@@ -30,6 +30,7 @@
 
 #include "pcl_bievr/bievr_common.h"
 #include "pcl_bievr/bievr_cylinder.h"
+#include "pcl_bievr/bievr_point_plane.h"
 #include "pcl_bievr/bievr_solver.h"
 #include "pcl_bievr/bievr_voxel_map.h"
 
@@ -148,10 +149,66 @@ struct PipelineConfig {
   /// cylinder is only a fallback where no patch exists (multi-building submap
   /// 0.77 -> 0.54 mm, park 2.06 -> 2.84 mm).
   bool cylinder_first = true;
+  /// Extract cylinders from the **source** cloud too and associate them with the
+  /// target's 3D-3D (axis direction, axis line, radius ratio) instead of trusting
+  /// the absolute radius. A source point then keeps its *relative* position on
+  /// its own cylinder, r = rho_t(T p) - (r_t / r_s) rho_s(p), which cancels the
+  /// extraction's systematic ~5 % radius shrink that the absolute form bakes into
+  /// the pose. Adds one extraction over the (single-scan) source.
+  bool use_source_cylinders = true;
+  /// The 3D-3D association parameters (see bievr_cylinder.h).
+  CylinderBindingConfig cylinder_binding;
+  /// Give the cylinder term to the *polish* stage as well. Off by default, and
+  /// measured: the polish runs at a `polish_loss_delta` of 1 cm, but the cylinder
+  /// residual carries the extraction's systematic 3-7 mm radius bias (REVIEW
+  /// 10.4), which at that threshold is signal rather than noise. Adding the term
+  /// there costs street submap 0.66 -> 1.63 mm, park submap 0.62 -> 1.13 and buys
+  /// nothing (pole field 4.76 -> 4.49 mm, both ~0.008 deg). The term keeps its
+  /// priority rule in the pyramid, where the basin and the yaw are decided.
+  bool cylinder_in_polish = false;
   /// Extraction parameters. `voxel_size` is derived from `voxel_size` unless set.
   CylinderConfig cylinder;
   /// Extraction is skipped entirely on clouds below this size.
   int64_t min_cylinder_points = 1000;
+  // -------------------------------------------------------------- point planes
+  /// Fit a plane to the k nearest *target points* around every correspondence
+  /// that the patch cascade left to the coarse fallback, and register it
+  /// point-to-plane (see bievr_point_plane.h). This is the model GICP uses and
+  /// the reason a single scan trails it by 0.65-2.4 mm: most points of a sparse
+  /// scan never resolve a 2.5 cm pixel, so they live on the fallback, whose
+  /// voxel patch is fitted to the voxel's own 5-10 points. The k-NN plane is
+  /// fitted to the actual neighbourhood (0.15 m thinning, k = 12, planar by the
+  /// same criterion as the map), which is better conditioned exactly there.
+  bool use_point_planes = true;
+  /// Weight of the k-NN plane term. Coincides with plane_fallback_weight by
+  /// design: both are the same regime, only the plane differs, so the term is a
+  /// drop-in replacement inside the fallback.
+  double point_plane_weight = 0.5;
+  /// true: the k-NN plane is tried *before* the voxel-plane fallback, i.e. it
+  /// replaces the voxel plane wherever it exists. Measured better on the
+  /// structured scenes (multi-building submap 0.54 -> 0.38 mm, street submap
+  /// 1.13 -> 0.54) but it *degrades* the two degenerate scenes (corridor submap
+  /// 163 -> 278 mm with one success lost, open field submap 191 -> 326 mm with
+  /// the last success lost), because there a fallback plane adds information
+  /// along the weak direction rather than accuracy. false keeps the shipped
+  /// voxel plane wherever it exists and uses the k-NN plane only where the map
+  /// has nothing, which is where the win comes from anyway.
+  bool point_plane_prefer = false;
+  /// The term is used only on maps with a voxel size at or below this [m]; 0 =
+  /// the finest level only (voxel_size). Coarse levels keep the shipped model:
+  /// their patches are large, so the fallback is rare there, and a biased
+  /// fallback at a coarse level moves the *basin*, not just the refinement.
+  double point_plane_max_voxel = 0.0;
+  /// Index parameters (`thin_leaf`, `k`, `max_radius`, `max_planarity`).
+  PointPlaneConfig point_plane;
+  /// .. note that PointPlaneConfig::max_planarity defaults to 0.02 and
+  /// max_thickness to 0.03 here (stricter than the voxel map's 0.15): a k-NN
+  /// neighbourhood spans 0.4-0.5 m instead of one 0.25 m voxel, and with the
+  /// map's 0.15 gate the park's foliage passed as "planar" and cost 4x accuracy
+  /// (park single scan 2.25 -> 8.26 mm).
+  /// The index is skipped on clouds below this size.
+  int64_t min_point_plane_points = 2000;
+
   /// Levels coarser than this are dropped (the finest level is always kept).
   /// 0 = derive it from the target extent: ratio * bbox diagonal. A 4 m voxel
   /// only makes sense if the scene is much larger than 4 m.
@@ -324,6 +381,13 @@ struct PipelineResult {
   int num_cylinders = 0;     ///< cylinders extracted from the target cloud
   double cylinder_ms = 0.0;  ///< extraction time
   int cylinder_points = 0;   ///< source points registered to a cylinder (finest level)
+  int num_source_cylinders = 0;    ///< cylinders extracted from the source cloud
+  int cylinder_matches = 0;        ///< source cylinders associated with a target one
+  int relative_cylinder_points = 0;  ///< source points that used the radius-ratio residual
+  double source_cylinder_ms = 0.0;   ///< source extraction time
+  int point_plane_points = 0;  ///< source points that took a k-NN plane (finest level)
+  int num_point_planes = 0;    ///< index points with an accepted plane
+  double point_plane_ms = 0.0; ///< index build time (thinning + tree)
   int num_hypotheses = 0;    ///< hypotheses scored on the coarse level
   int best_hypothesis = 0;   ///< index of the refined one
   std::vector<double> hypothesis_costs;

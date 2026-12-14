@@ -140,6 +140,63 @@ bool NearestNeighborIndex::nearest(const Vector3d& query, double& sq_distance, E
   return true;
 }
 
+void NearestNeighborIndex::searchK(int node_id, const Vector3d& query, int k, int& count,
+                                  double& worst_sq, int64_t* indices, double* sq) const {
+  const Node& node = nodes_[static_cast<size_t>(node_id)];
+  const Vector3d clamped = query.cwiseMax(node.min).cwiseMin(node.max);
+  if ((query - clamped).squaredNorm() >= worst_sq) return;
+
+  if (node.left < 0) {
+    for (int i = node.begin; i < node.end; ++i) {
+      const uint32_t pi = indices_[static_cast<size_t>(i)];
+      const double d = (points_->col(pi) - query).squaredNorm();
+      if (d >= worst_sq && count >= k) continue;
+      // Insertion into the sorted (ascending) top-k list.
+      int pos = (count < k) ? count : k - 1;
+      while (pos > 0 && sq[pos - 1] > d) {
+        if (pos < k) {
+          sq[pos] = sq[pos - 1];
+          indices[pos] = indices[pos - 1];
+        }
+        --pos;
+      }
+      if (pos < k && (count < k || d < sq[k - 1])) {
+        sq[pos] = d;
+        indices[pos] = static_cast<int64_t>(pi);
+        if (count < k) ++count;
+      }
+      worst_sq = (count >= k) ? sq[k - 1] : worst_sq;
+    }
+    return;
+  }
+  const Node& left = nodes_[static_cast<size_t>(node.left)];
+  const Node& right = nodes_[static_cast<size_t>(node.right)];
+  const double left_d = (query - query.cwiseMax(left.min).cwiseMin(left.max)).squaredNorm();
+  const double right_d = (query - query.cwiseMax(right.min).cwiseMin(right.max)).squaredNorm();
+  if (left_d < right_d) {
+    searchK(node.left, query, k, count, worst_sq, indices, sq);
+    searchK(node.right, query, k, count, worst_sq, indices, sq);
+  } else {
+    searchK(node.right, query, k, count, worst_sq, indices, sq);
+    searchK(node.left, query, k, count, worst_sq, indices, sq);
+  }
+}
+
+size_t NearestNeighborIndex::nearestK(const Vector3d& query, int k, double max_distance,
+                                      int64_t* out_indices, double* out_sq_distances) const {
+  if (empty() || k <= 0) return 0;
+  std::vector<int64_t> local_idx(static_cast<size_t>(k), -1);
+  std::vector<double> local_sq(static_cast<size_t>(k), std::numeric_limits<double>::infinity());
+  int count = 0;
+  double worst_sq = max_distance * max_distance;
+  searchK(0, query, k, count, worst_sq, local_idx.data(), local_sq.data());
+  for (int i = 0; i < count; ++i) {
+    out_indices[i] = local_idx[static_cast<size_t>(i)];
+    if (out_sq_distances != nullptr) out_sq_distances[i] = local_sq[static_cast<size_t>(i)];
+  }
+  return static_cast<size_t>(count);
+}
+
 size_t NearestNeighborIndex::countWithin(const Matrix3X& queries, double max_distance) const {
   size_t count = 0;
   for (Eigen::Index i = 0; i < queries.cols(); ++i) {

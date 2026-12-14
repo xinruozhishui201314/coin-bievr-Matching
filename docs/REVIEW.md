@@ -1050,3 +1050,241 @@ unaffected by any of this: it is a *success-rate* claim at 1 m / 1 m+ priors
 6. Cylinders are extracted from the **target** only. Extracting them from the
    source as well would give a 3D-3D association (MULO's approach) and a direct
    consistency check; not implemented.
+
+## 11. Round 9: per-point (k-NN) planes, and source-side cylinders
+
+Two changes were asked for:
+
+1. extract cylinders from the **source** cloud as well and associate them 3D-3D
+   with the target's, so that the cylinder residual stops depending on the
+   *absolute* radius (whose systematic 5 % shrink is §10.4);
+2. fit a plane to the **k nearest target points** of every correspondence
+   ("per-point plane"), which is the model GICP uses and the reason a single scan
+   trailed it by 0.65-2.4 mm (§8, docs/COMPARISON.md).
+
+Both are in. The second one is the win of the round; the first one is a
+correctness improvement that measures as a wash, and this section says exactly
+why. One defect of round 8 was found on the way (§11.2).
+
+### 11.1 What changed
+
+| file | change |
+|---|---|
+| `include/pcl_bievr/bievr_common.h`, `src/bievr_common.cpp` | `NearestNeighborIndex::nearestK(q, k, max_radius, ids, sq)` - a real k-NN query with a bounded insertion list and box-distance pruning. Verified against brute force in `nearest_k_matches_brute_force` (320 distances, exact to 1e-12). |
+| `include/pcl_bievr/bievr_point_plane.h`, `src/bievr_point_plane.cpp` | **new**: `PointPlaneIndex` - a thinned target cloud in a KD-tree, the total-least-squares plane of each point's own k nearest neighbours, computed **lazily and cached per target point**, gated on planarity, absolute thickness and in-plane extent. |
+| `src/bievr_solver.cpp` | new residual branch for the k-NN plane (`point_plane_weight`, `point_plane_prefer`, per-point plane cache with a `point_plane_refresh` distance), and the **relative** cylinder residual (`cylinder_relative`). |
+| `src/bievr_cylinder.cpp` | `bindSourceCylinders(...)`: per-point binding to the source cylinders + the 3D-3D cylinder association (axis angle, axis-line distance, radius ratio). |
+| `src/bievr_pipeline.cpp` | builds the plane index and the source cylinders once per alignment, binds them per level, and attaches *all* models to *all* three solver construction sites through one helper. |
+
+The solver keeps its "a bare `Solver` behaves exactly as before" property: every
+new weight defaults to 0 in `SolverConfig`, and the pipeline supplies the models.
+
+### 11.2 A defect found in round 8: the polish stage had no models
+
+The polish stage (`pipeline.h`, `polish_loss_delta`) constructs its own `Solver`
+and used to call neither `setCylinders` nor (now) `setPointPlanes`. So from round 8
+on, the cylinder term was active in the pyramid and **silently absent from the
+polish**, which is the last and tightest solve of every alignment. It was found
+because the new `point_plane_points` counter read exactly 0 while the planes were
+measurably active.
+
+Fixing it (giving the polish everything) made the *round-8* configuration worse:
+the polish runs at a 1 cm robust threshold, and the cylinder residual carries a
+3-7 mm radius bias, so at that threshold the bias is signal. Measured, street
+submap with cylinders in the polish: **0.66 -> 1.63 mm**; park submap 0.62 -> 1.13.
+
+The shipped rule is therefore:
+
+* every solver gets the **plane** models (they belong in a tight solve),
+* the polish gets the cylinder term only with `cylinder_in_polish = true`
+  (default false, measured as above).
+
+That is now a deliberate, documented decision instead of an accident, and with it
+the round-8 rows reproduce (`base` column of §11.4).
+
+### 11.3 The per-point plane model
+
+The voxel map represents the target by one patch per 0.25 m voxel, sampled
+through a 2.5 cm height image. A single scan resolves that pixel for only 9-50 %
+of its points (§10.5), so the rest live on the coarse fallbacks. GICP instead
+fits a plane to the k nearest *points* around each correspondence, and that is
+where its single-scan advantage comes from.
+
+`PointPlaneIndex` is that model, built as an **addition**, not a replacement:
+
+* the target is thinned to voxel centroids (`thin_leaf = 0.15 m`) and put in a
+  KD-tree; `prime` query is a real nearest-neighbour search, not a cell scan;
+* the plane of an index point is the TLS plane of its own `k = 12` nearest
+  neighbours within `max_radius = 0.6 m`. It is computed **on demand and cached
+  per target point**, so the eigen decomposition happens once per target point
+  per alignment, not once per query (park single scan: 11 k planes for 39 k
+  source points, 12-18 ms including the build);
+* a neighbourhood is accepted only if it passes **three** gates:
+  planarity `sqrt(l0/l2) <= 0.02`, absolute thickness `sqrt(l0) <= 0.03 m`, and
+  in-plane extent `sqrt(l1/l2) >= 0.05`. The first two reject foliage, the third
+  rejects a 1-D neighbourhood (a scan ring, a pole, a rope) - which is "perfectly
+  planar and perfectly thin" and would otherwise pass both;
+* the solver caches the matched target point per source point and only re-queries
+  it when the source point has moved more than 0.2 m (`point_plane_refresh`).
+  Without that cache the tree queries alone cost more than the whole solve.
+
+**The gates are the model.** The planarity gate is the one knob that decides
+whether the term helps or destroys the estimate:
+
+| planarity gate | park 1 scan | park 5 scans | street 1 scan | street 5 scans |
+|---|---|---|---|---|
+| 0.15 (= the voxel map's value) | 8.26 | 3.99 | 0.91 | 0.54 |
+| 0.05 | **1.83** | 1.96 | 0.76 | 0.68 |
+| 0.02 (shipped) | 1.58 | 1.50 | 0.88 | 0.54 |
+| thickness 0.02 alone, planarity 0.15 | 5.33 | 3.87 | - | - |
+
+A k-NN neighbourhood spans 0.4-0.5 m instead of one 0.25 m voxel, so its
+`l0/l2` is much larger for the same surface roughness: the map's 0.15 admits leaf
+clusters as "planes", and a leaf cluster's plane is not a surface - it is 4x
+worse than no plane at all on the park. The thickness gate alone does *not* fix
+it (the clusters are thin, they are just not surfaces); the ratio is what
+separates them. The extent gate was added after `point_plane_index_accepts_
+surfaces_and_rejects_structure` showed that a pure line passes both other gates.
+
+### 11.4 Measured: the default table
+
+`base` = the round-8 model (cylinders on, plane term off); `round 9` = the
+shipped default (plane term on with `point_plane_prefer = false`, planarity 0.02,
+thickness 0.03, weight 0.5; source cylinders + 3D-3D association on).
+Synthetic scenes, 128x1024, 2 cm range noise, 3 seeds, 0.5 m / 5 deg prior,
+mean translation error in mm for a 1-scan / 5-scan target, successes in brackets:
+
+| scene | base (round 8) | round 9 | change |
+|---|---|---|---|
+| park | 2.38 / 1.71 | **1.56 / 0.96** | -34 % / -44 % |
+| street | 2.38 / 0.92 | **1.33 / 0.97** | -44 % / +5 % |
+| multi-building | 1.69 / 0.38 | **1.51 / 0.31** | -11 % / -18 % |
+| industrial | 1.92 / 0.79 | **1.59 / 0.63** | -17 % / -20 % |
+| grove | 1.66 / 1.12 | **1.21 / 1.02** | -27 % / -9 % |
+| corridor | 48.81 (3/3) / 155.30 (1/3) | 50.31 (3/3) / 162.66 (1/3) | +3 % / +5 %, same successes |
+| open field | 197.55 (1/3) / 136.54 (1/3) | 199.31 (0/3) / **108.20 (1/3)** | +1 % / -21 %, one success lost |
+
+Sum over the ten structured rows (park, street, multi, industrial, grove):
+**14.95 -> 11.09 mm (-26 %)**. Success counts are unchanged on every structured
+scene (all 3/3).
+
+The two degenerate scenes are the honest cost. They are the two scenes that have
+been documented as unsolvable without a prior since round 3, and the term does not
+fix them - it re-rolls the answer along the unobservable direction. Corridor keeps
+3/3 at 1 scan (48.8 -> 50.3 mm) and 1/3 at 5 scans. The open field keeps 1/3 at 5
+scans and loses its single 1-scan success (197 -> 199 mm, i.e. the pose barely
+moved, the 100 mm bar was not met on any seed). `use_point_planes = false` restores
+the round-8 behaviour exactly.
+
+Where the win comes from: the correspondence ratio of the finest level rises from
+0.33 to 0.49 (park), 0.50 to 0.55 (street), 0.14 to 0.19 (multi-building), which
+means 2-6 k additional points per alignment get a geometric residual - the points
+for which the voxel cascade has nothing at all.
+
+### 11.5 Knobs that were measured and rejected
+
+| variant | park 1|5 | street 1|5 | multi 1|5 | corridor 1 | verdict |
+|---|---|---|---|---|---|---|
+| `prefer = true` (plane before the voxel plane) | 1.58/1.50 | 0.91/0.54 | 0.56/0.38 | 72.9 (2/3) | better on structure, **loses a corridor success** -> off |
+| `prefer = true`, finest level only | 1.79/1.33 | 0.91/1.25 | 1.48/0.66 | 34.3 (3/3) | recovers the corridor but pays 0.4-1 mm on multi/street |
+| `max_distance = 0.25` | 1.73/1.41 | 1.23/0.89 | - | 50.5 (3/3) | a tie, one more knob, not shipped |
+| `k = 8` | 1.58/1.24 | 0.82/0.64 | - | 86.1 (2/3) | inside noise on structure, worse on corridor |
+| weight 0.25 | 1.79/1.57 | 1.43/1.03 | - | 42.7 (2/3) | mostly worse; the term is not a bias to be damped |
+| `point_plane_max_voxel = finest` | inert at `prefer = false` | | | 72.9 -> 34.3 at `prefer = true` | kept for `prefer = true` only |
+
+`point_plane_prefer = false` is the shipped default because it makes the term
+**purely additive**: it cannot displace a voxel plane that the shipped model
+already had, so the only points whose residual changes are the ones that had
+nothing. That is also why it keeps the two degenerate scenes from getting worse
+in kind, and why it costs 0.3-0.6 mm against `prefer = true` on the submap rows.
+
+### 11.6 Source cylinders and the 3D-3D association
+
+The extraction runs on the **source** cloud too (full resolution, once per
+alignment, 7-15 ms), and `bindSourceCylinders` associates every source cylinder
+with a target one at the pose the level starts from:
+
+* axis direction within 15 deg after applying that pose,
+* axis *lines* within 0.4 m of each other (perpendicular offset, the axial
+  component is not a constraint),
+* radius ratio within 0.7-1.4.
+
+A point bound to an associated pair then uses the **ratio** residual
+
+```
+r = rho_t(T p) - (r_t / r_s) * rho_s(p)
+```
+
+instead of `rho_t(T p) - r_t`. `rho_s` is fixed in the source frame, so a common
+relative radius bias cancels and only the axis line (direction + offset, no
+radius) has to be matched. The Jacobian is unchanged - the radial direction is the
+same - so this is a pure substitution of the residual's zero.
+
+Measured (both columns otherwise identical, 3 seeds, mm 1|5):
+
+| scene | absolute (round 8 form) | relative (3D-3D) |
+|---|---|---|
+| park | 1.50 / 1.58 | 1.58 / **0.63** |
+| street | 0.88 / 1.13 | 1.10 / 0.90 |
+| multi-building | 1.70 / 0.54 | 2.24 / **0.40** |
+| industrial | 1.33 / 0.86 | 1.33 / 0.81 |
+| grove | 1.38 / 0.99 | 1.78 / 1.00 |
+| corridor, open field | identical | identical (no cylinders) |
+| sum, ten structured rows | 11.89 | **11.77** |
+
+**Verdict: a wash (-1 %), and the mechanism is clear.** Two facts explain it:
+
+1. The association fires for only **0.4-1.7 k points** per alignment (park 545,
+   street 500, multi 415, industrial 0-40, corridor 0), because a *single scan*
+   of a pole is often below the extraction gates (min 40 points, 100 deg
+   coverage). The absolute residual still serves every other cylinder point.
+2. Even where it fires, the informative part of the residual - the **radial
+   direction** - is identical in both forms. Only the *offset* changes, and the
+   offset was already damped by `cylinder_weight = 0.5`.
+
+So the 3D-3D association removes the dependence on the absolute radius (which was
+the ask) but does not buy accuracy, because that dependence was never the
+bottleneck: the radius bias is 5 mm and it applies to a few hundred points out of
+40 k. It is shipped on (`use_source_cylinders = true`) because it is the more
+principled parameterisation of the same constraint and it cannot fire where it
+cannot help; `use_source_cylinders = false` restores the absolute form in one line.
+
+This is also why the *industrial* recall (0 %) is untouched by it: nothing is
+extracted from either side there, so there is nothing to associate (§10.8 item 1;
+the k-NN plane term is what improved that scene, 1.92 -> 1.59 mm).
+
+### 11.7 Cost
+
+| item | cost |
+|---|---|
+| `PointPlaneIndex::build` (thin + tree) | 10-70 ms per alignment (park 1 scan 12 ms, 5 scans 45 ms; 27 k index points from 76 k) |
+| plane lookups | cached; 1-2 k tree queries per alignment |
+| source cylinder extraction | 7-15 ms |
+| `bindSourceCylinders` | O(points x cylinders) per level, < 2 ms |
+| end-to-end | +10-20 % wall clock on a single scan (park 8.2 -> 9.5 s), +15 % on a submap |
+
+The alignment time dominates everything (the term is < 1 % of it), because the
+pipeline still runs the yaw sweep plus up to 3 pyramid refinements.
+
+### 11.8 Limitations, stated up front
+
+1. **The two degenerate scenes do not improve** (corridor, open field). One open
+   field success (1 scan) is lost at 3 seeds. Anything that adds constraints to an
+   unobservable direction re-rolls the answer; the term is not a degeneracy fix
+   and was never claimed to be.
+2. **`point_plane_prefer = true` is measurably better on structured scenes**
+   (multi submap 0.54 -> 0.38, street submap 1.13 -> 0.54) and measurably worse on
+   the degenerate ones. It is one flag away if a project only ever sees structure.
+3. **The gates are calibrated on 2 cm-noise 128x1024 synthetic scans.** A sensor
+   with 5 cm noise would need a larger `max_thickness`; a 16-beam scan a larger
+   `max_radius`. Re-measure before trusting the defaults on other data.
+4. **The correspondence ratio is no longer a validity test.** A plane can be fitted
+   to almost any neighbourhood, so even two *unrelated* scenes now report ~0.31
+   (they reported 0.09-0.3 before). `compute_fitness_metrics` /
+   `inlier_ratio` remain the verdict; the ratio's thresholds from rounds 6-8 are not
+   comparable any more.
+5. **A single-scan *source* rarely yields cylinders**, so the 3D-3D association is
+   mostly a submap-to-map feature in practice (11.6).
+6. **Memory**: the index keeps a copy of the thinned target (27 k x 3 doubles, 0.6 MB)
+   plus one `(c, n)` pair per index point (1.3 MB). The per-point plane cache in
+   the solver is 56 bytes per source point (2.2 MB at 40 k).

@@ -31,6 +31,7 @@
 #include <unordered_map>
 
 #include "pcl_bievr/bievr_cylinder.h"
+#include "pcl_bievr/bievr_point_plane.h"
 #include "pcl_bievr/bievr_voxel_map.h"
 
 namespace bievr {
@@ -115,6 +116,37 @@ struct SolverConfig {
   /// 0.5) compensates for the ~5 % radius shrink that the extraction inherits from
   /// observing a pole from one side with range noise.
   double cylinder_weight = 0.0;
+  /// Weight of the **per-point (k-NN) plane** residual (see
+  /// bievr_point_plane.h). Used for the points for which the patch cascade
+  /// produces nothing - the coarse fallback that a sparse scan lives on. The
+  /// k-NN plane is fitted to the actual neighbouring *points* of the target
+  /// around the correspondence instead of to the voxel's own points, which is
+  /// the model GICP uses and the reason its single-scan accuracy is better.
+  /// 0 disables it (the solver default; the pipeline turns it on).
+  double point_plane_weight = 0.0;
+  /// true: the k-NN plane is tried before the voxel plane fallback
+  /// (plane_fallback_weight). false: only where the voxel plane is unusable.
+  bool point_plane_prefer = true;
+  /// Re-query the target neighbourhood once the source point has moved this far
+  /// from where its plane was cached [m]. The plane itself stays valid while the
+  /// point stays inside the neighbourhood, so this is a cache refresh, not a
+  /// correspondence radius.
+  double point_plane_refresh = 0.2;
+
+  /// Measure the cylinder residual against the *ratio* of the two fitted radii
+  /// instead of the target radius alone:
+  ///
+  ///   r = rho_t(T p) - (r_t / r_s) * rho_s(p)
+  ///
+  /// where rho_s is the point's own distance to its *source* cylinder. The
+  /// extraction's radius bias is a systematic shrink of the fitted circle
+  /// (REVIEW 10.4: -5.4 mm on a 12-20 cm pole, reproduced by Gauss-Newton from
+  /// ground truth), so two fits of the same pole are small by a similar
+  /// *relative* amount and the ratio cancels it, while the absolute form
+  /// (rho_t - r_t) bakes the bias into the pose. Needs the source cylinders and
+  /// their 3D-3D association (setSourceCylinders); a point without one keeps the
+  /// absolute residual, so this can only change what it can improve.
+  bool cylinder_relative = true;
   /// |radial distance - radius| gate of the cylinder residual [m].
   double cylinder_gate = 0.15;
   /// Give the cylinder residual priority over the patch correspondence (a pole
@@ -179,6 +211,8 @@ struct SolverResult {
   bool valid = false;  ///< converged AND enough correspondences
   int iterations = 0;
   int effective_points = 0;      ///< points with a geometric correspondence
+  int point_plane_points = 0;    ///< of which took the per-point (k-NN) plane
+  int relative_cylinder_points = 0;  ///< of which used the source->target radius ratio
   int intensity_points = 0;      ///< points that also had a photometric residual
   int total_points = 0;
   double correspondence_ratio = 0.0;
@@ -229,6 +263,24 @@ class Solver {
   /// point-to-cylinder residual.
   void setCylinders(const std::vector<Cylinder>* cylinders);
 
+  /// Source-frame cylinders + their per-point binding + the 3D-3D association to
+  /// the target cylinders (see bindSourceCylinders). The binding is built by the
+  /// pipeline for *this* source array, so `binding->cylinder_of_point` must have
+  /// one entry per source point. Passing nullptr restores the absolute residual.
+  void setSourceCylinders(const std::vector<Cylinder>* source_cylinders,
+                          const SourceCylinderBinding* binding) {
+    source_cylinders_ = source_cylinders;
+    source_binding_ = binding;
+  }
+
+  /// Per-point (k-NN) plane model of the target (see bievr_point_plane.h). The
+  /// pointer must stay valid for the lifetime of the solver; a null pointer
+  /// disables the term.
+  void setPointPlanes(const PointPlaneIndex* indices) {
+    point_planes_ = indices;
+    point_plane_cached_.assign(0, 0);
+  }
+
   /// Runs the optimisation. `T` is the initial guess on input and the estimate on
   /// output. Returns result().valid.
   bool align(Isometry3d& T);
@@ -249,6 +301,8 @@ class Solver {
  private:
   struct Stats {
     int effective = 0;
+    int point_plane = 0;
+    int relative_cylinder = 0;
     int intensity = 0;
     int unmatched = 0;
   };
@@ -266,6 +320,15 @@ class Solver {
 
   const std::vector<const VoxelMap*> maps_;  ///< finest -> coarsest
   const std::vector<Cylinder>* cylinders_ = nullptr;
+  const std::vector<Cylinder>* source_cylinders_ = nullptr;
+  const SourceCylinderBinding* source_binding_ = nullptr;
+  const PointPlaneIndex* point_planes_ = nullptr;
+  /// Per-source-point cache of the matched k-NN plane. `mutable` because
+  /// linearize() is const but the cache is an implementation detail.
+  mutable std::vector<uint8_t> point_plane_cached_;
+  mutable std::vector<Vector3d> point_plane_centroid_;
+  mutable std::vector<Vector3d> point_plane_normal_;
+  mutable std::vector<Vector3d> point_plane_anchor_;
   /// Spatial hash of the cylinders (cell -> cylinder indices), built by
   /// setCylinders. Iterating a 40-pole list per source point per iteration was
   /// ~20 % of the runtime; the hash makes it negligible.
