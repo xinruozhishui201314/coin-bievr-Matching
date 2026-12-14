@@ -193,11 +193,49 @@ class VoxelMap {
     }
   };
 
-  /// Builds (once) and returns the flat index.
+  /// Returns the flat index. integrate() builds it eagerly; the lazy path here
+  /// only covers maps that were never integrated (it is not thread safe).
   const QueryIndex& queryIndex() const;
   /// Same results as voxelAt() / nearestObservedVoxel(), through the flat index.
   const Voxel* voxelAtFast(const Vector3d& point) const;
   const Voxel* nearestObservedVoxelFast(const Vector3d& point) const;
+
+  // ------------------------------------------- seven-voxel fallback (hot path)
+  /// BIEVR's fallback asks for the observed voxel with the closest centroid
+  /// among the cell that contains the point and its six face neighbours. That is
+  /// seven hash probes and up to seven dereferences of the (large) Voxel struct
+  /// per source point per iteration, and it is the single most expensive lookup
+  /// in the solver. The candidate *set* of a cell depends only on the cell, so
+  /// it is precomputed once: one probe then yields the whole list, in probe
+  /// order, with the centroids inline (no Voxel dereference to compare them).
+  struct NeighborNode {
+    const Voxel* voxel = nullptr;
+    Vector3d centroid = Vector3d::Zero();
+    /// 0 = the voxel of the cell itself, 1..6 = neighbor_offsets_ order. The
+    /// list is stored in this order, so the first minimum reproduces the
+    /// reference tie-breaking exactly.
+    uint8_t rank = 0;
+  };
+  struct NeighborIndex {
+    std::vector<uint64_t> keys;       ///< per slot, the cell hash
+    std::vector<int32_t> cell_of_slot; ///< per slot, cell id + 1 (0 = free)
+    std::vector<int32_t> cell_begin;  ///< per cell, first node
+    std::vector<int32_t> cell_count;  ///< per cell, number of nodes
+    std::vector<NeighborNode> nodes;  ///< the candidates, grouped by cell
+    uint64_t mask = 0;
+    size_t size_bytes() const {
+      return keys.capacity() * sizeof(uint64_t) + cell_of_slot.capacity() * sizeof(int32_t) +
+             cell_begin.capacity() * sizeof(int32_t) + cell_count.capacity() * sizeof(int32_t) +
+             nodes.capacity() * sizeof(NeighborNode);
+    }
+  };
+
+  /// Returns the fallback candidate index (built eagerly by integrate(); see
+  /// queryIndex() on the lazy path).
+  const NeighborIndex& neighborIndex() const;
+  /// `voxelAtFast(point) ? nearestObservedVoxelFast(point) : nullptr` - exactly
+  /// that result, with a single probe instead of up to eight.
+  const Voxel* resolveFast(const Vector3d& point) const;
 
   /// Number of allocated voxels (observed or not) and of observed ones.
   size_t numVoxels() const { return entries_.size(); }
@@ -230,6 +268,10 @@ class VoxelMap {
   struct Entry {
     Voxel voxel;
     std::list<uint64_t>::iterator lru_it;
+    /// Integer cell index of the voxel (the key of this entry), kept so that the
+    /// fallback index can enumerate the six face neighbours without inverting the
+    /// Morton hash.
+    Eigen::Vector3i index = Eigen::Vector3i::Zero();
   };
 
   // COIN-BIEVR pipeline, in the order integrate() invokes it.
@@ -246,6 +288,7 @@ class VoxelMap {
   void computeIntensityStructure(Voxel& voxel) const;
   Vector3d voxelOrigin(const Vector3d& point) const;
   void buildQueryIndex() const;
+  void buildNeighborIndex() const;
 
   VoxelMapConfig config_;
   double inv_voxel_size_ = 2.0;
@@ -255,6 +298,7 @@ class VoxelMap {
   Eigen::MatrixXf gauss_kernel_;
   std::vector<Eigen::Vector3d> neighbor_offsets_;
   mutable std::unique_ptr<QueryIndex> query_;
+  mutable std::unique_ptr<NeighborIndex> neighbors_;
   std::unordered_map<uint64_t, Entry> entries_;
   std::list<uint64_t> lru_;
   size_t num_observed_ = 0;

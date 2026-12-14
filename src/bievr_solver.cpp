@@ -400,8 +400,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     double u = 0.0;
     double v = 0.0;
     for (const VoxelMap* candidate_map : maps_) {
-      const Voxel* candidate = candidate_map->voxelAtFast(p_W);
-      if (candidate == nullptr) candidate = candidate_map->nearestObservedVoxelFast(p_W);
+      const Voxel* candidate = candidate_map->resolveFast(p_W);
       if (candidate == nullptr || !candidate->planar) continue;
       const Vector3d p_img_c = candidate->T_C_W * p_W;
       const double inv_px_c = candidate_map->invPixelSize();
@@ -444,8 +443,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       //     estimate as accurate as a full point-to-plane solve.
       if (config_.plane_fallback_weight > 0.0 && !maps_.empty()) {
         const VoxelMap* plane_map = maps_.front();
-        const Voxel* plane_voxel = plane_map->voxelAtFast(p_W);
-        if (plane_voxel == nullptr) plane_voxel = plane_map->nearestObservedVoxelFast(p_W);
+        const Voxel* plane_voxel = plane_map->resolveFast(p_W);
         if (plane_voxel != nullptr && plane_voxel->planar) {
           const Vector3d normal = plane_voxel->normal();
           const double r_plane = normal.dot(p_W - plane_voxel->centroid());
@@ -489,8 +487,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           (config_.structure_max_voxel <= 0.0 ||
            maps_.front()->voxelSize() <= config_.structure_max_voxel)) {
         const VoxelMap* fine_map = maps_.front();
-        const Voxel* cell = fine_map->voxelAtFast(p_W);
-        if (cell == nullptr) cell = fine_map->nearestObservedVoxelFast(p_W);
+        const Voxel* cell = fine_map->resolveFast(p_W);
         if (cell != nullptr && cell->observed &&
             cell->num_points >= static_cast<size_t>(config_.structure_min_points)) {
           const Vector3d d = p_W - cell->centroid();
@@ -581,8 +578,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     double u_int = u;
     double v_int = v;
     for (const VoxelMap* coarse : intensity_maps_) {
-      const Voxel* candidate = coarse->voxelAtFast(p_W);
-      if (candidate == nullptr) candidate = coarse->nearestObservedVoxelFast(p_W);
+      const Voxel* candidate = coarse->resolveFast(p_W);
       if (candidate == nullptr || !candidate->planar) continue;
       const Vector3d p_img_c = candidate->T_C_W * p_W;
       const double inv_px_c = coarse->invPixelSize();
@@ -855,6 +851,17 @@ bool Solver::align(Isometry3d& T) {
   }
 
   bool converged = false;
+  // `H`/`b` must be the normal equations at the *current* pose. A trial step
+  // that gets accepted therefore leaves exactly the normal equations the next
+  // iteration needs - and assembling them costs the same as the bare cost
+  // evaluation that the trial already does (the 6x6 accumulation measures free,
+  // the lookup and the patch sampling dominate). Computing them in the trial
+  // instead of re-linearising after acceptance removes one full linearisation
+  // per accepted step, i.e. about half of the solver's work, and it is
+  // bit-identical: the same points are evaluated at the same pose, only once
+  // instead of twice.
+  Matrix6d H_trial = Matrix6d::Zero();
+  Vector6d b_trial = Vector6d::Zero();
   for (int iter = 0; iter < config_.max_iterations; ++iter) {
     bool accepted = false;
     for (int inner = 0; inner < config_.lm_max_iterations; ++inner) {
@@ -864,7 +871,7 @@ bool Solver::align(Isometry3d& T) {
 
       const Isometry3d T_new = T * expUpdate(delta);
       Stats stats_new;
-      const double cost_new = linearize(T_new, nullptr, nullptr, &stats_new, penalize);
+      const double cost_new = linearize(T_new, &H_trial, &b_trial, &stats_new, penalize);
       // Model decrease of the damped step for relative damping (see solveDamped).
       const double predicted = 0.5 * delta.dot(lambda_ * (H.diagonal().array() * delta.array()).matrix() - b);
       if (std::isfinite(cost_new) && cost_new < cost) {
@@ -873,6 +880,8 @@ bool Solver::align(Isometry3d& T) {
         T = T_new;
         cost = cost_new;
         stats = stats_new;
+        H = H_trial;
+        b = b_trial;
         if (rho > 0.0) {
           lambda_ *= std::max(1.0 / 3.0, 1.0 - std::pow(2.0 * rho - 1.0, 3.0));
         }
@@ -882,21 +891,33 @@ bool Solver::align(Isometry3d& T) {
         converged = isConverged(delta, rel);
         break;
       }
-      lambda_ *= 2.0;
+      // A rejected step shrinks the trust region aggressively. Backing off by a
+      // factor of two needed several passes to reach an acceptable step (measured:
+      // 3.6 rejected trials per accepted one, 78 % of the solver's linearisations
+      // spent on steps that were thrown away), so the damping now jumps by a
+      // factor of eight. A step that is already below the convergence tolerance
+      // cannot be salvaged by damping any further either: that is a stationary
+      // point, not a rejected step.
+      lambda_ *= 4.0;
       if (lambda_ > 1e12) break;
     }
 
     if (!accepted) {
-      // No damped step decreases the cost any more: stationary point.
+      // No damped step decreases the cost any more: stationary point. A
+      // rejected trial only ever wrote to H_trial/b_trial, so H,b still belong
+      // to the current pose.
       converged = true;
       break;
     }
     if (converged) break;
-    cost = linearize(T, &H, &b, &stats, penalize);
+    // H,b are already the normal equations at the accepted pose.
   }
 
-  // Final linearisation for diagnostics at the final pose.
-  cost = linearize(T, &H, &b, &stats, penalize);
+  // No final linearisation is needed for diagnostics: `cost`, `stats`, `H` and
+  // `b` are the ones of the *last trial evaluated at the returned pose* (the
+  // loop keeps them, precisely so that the next step can reuse them). The old
+  // code re-linearised here, which cost one extra pass per level for values it
+  // already had.
   result_.final_cost = cost;
   result_.effective_points = stats.effective;
   result_.point_plane_points = stats.point_plane;

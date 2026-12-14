@@ -10,8 +10,9 @@
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
-#include <thread>
 #include <cmath>
+#include <thread>
+#include <unordered_map>
 #include <numeric>
 #include <tuple>
 
@@ -55,6 +56,7 @@ VoxelMap::VoxelMap(const VoxelMapConfig& config) : config_(config) {
 
 void VoxelMap::clear() {
   query_.reset();
+  neighbors_.reset();
   entries_.clear();
   lru_.clear();
   num_observed_ = 0;
@@ -62,7 +64,8 @@ void VoxelMap::clear() {
 
 bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* intensities,
                          const std::vector<double>* ranges) {
-  query_.reset();  // the flat index is a snapshot of entries_
+  query_.reset();
+  neighbors_.reset();  // the flat index is a snapshot of entries_
   const Eigen::Index n = points.cols();
   if (n == 0) return false;
   if (intensities != nullptr && static_cast<Eigen::Index>(intensities->size()) != n) {
@@ -103,7 +106,13 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
     const uint64_t hash = hashed[i].first;
     auto it = entries_.find(hash);
     if (it == entries_.end()) {
-      it = entries_.emplace(hash, Entry{Voxel(), lru_.end()}).first;
+      Entry fresh;
+      fresh.lru_it = lru_.end();
+      // Any point of the group yields this voxel's cell index (they all hash to
+      // the same cell); the fallback index needs it to address the six face
+      // neighbours without inverting the Morton hash.
+      fresh.index = voxelIndex(hashed[i].second.head<3>(), inv_voxel_size_);
+      it = entries_.emplace(hash, std::move(fresh)).first;
       it->second.voxel.pending_points.reserve(8);
       lru_.push_front(hash);
       it->second.lru_it = lru_.begin();
@@ -202,6 +211,14 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
     lru_.pop_back();
   }
 
+  // Materialise both flat lookup structures here, where the map is final and no
+  // other thread can be reading it. The solver queries them from inside its
+  // parallel point loop, so a lazily built index would race: two threads could
+  // both see a null index, publish different tables, and a third could read a
+  // half-built one. (That race is exactly what the API-facade determinism test
+  // caught.)
+  buildQueryIndex();
+  buildNeighborIndex();
   return true;
 }
 
@@ -540,6 +557,135 @@ const Voxel* VoxelMap::voxelAtFast(const Vector3d& point) const {
     if (index.keys[slot] == key) return candidate;
     slot = (slot + 1) & index.mask;
   }
+}
+
+void VoxelMap::buildNeighborIndex() const {
+  auto index = std::make_unique<NeighborIndex>();
+
+  // 1) Every observed voxel with its integer cell index.
+  struct Source {
+    Eigen::Vector3i cell;
+    const Voxel* voxel;
+    Vector3d centroid;
+  };
+  std::vector<Source> sources;
+  sources.reserve(num_observed_);
+  for (const auto& entry : entries_) {
+    if (!entry.second.voxel.observed) continue;
+    sources.push_back(Source{entry.second.index, &entry.second.voxel,
+                             entry.second.voxel.centroid()});
+  }
+  if (sources.empty()) {
+    neighbors_ = std::move(index);
+    return;
+  }
+
+  // Integer offsets of the seven probes (self first, then the six faces), in the
+  // same order as neighbor_offsets_.
+  std::vector<Eigen::Vector3i> index_offsets;
+  index_offsets.reserve(neighbor_offsets_.size());
+  for (const Vector3d& offset : neighbor_offsets_) {
+    index_offsets.push_back(
+        Eigen::Vector3i(static_cast<int>(std::llround(offset.x() * inv_voxel_size_)),
+                        static_cast<int>(std::llround(offset.y() * inv_voxel_size_)),
+                        static_cast<int>(std::llround(offset.z() * inv_voxel_size_))));
+  }
+
+  // 2) Enumerate the (candidate voxel, cell) pairs and sort them by cell, then by
+  //    probe rank. A single sort replaces the per-cell hash map this used to
+  //    need: the cells come out grouped, and inside a cell the candidates come
+  //    out in probe order, which is the order the reference lookup scans them in.
+  struct Candidate {
+    uint64_t key;
+    int32_t source;
+    uint8_t rank;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(index_offsets.size() * sources.size());
+  for (size_t rank = 0; rank < index_offsets.size(); ++rank) {
+    for (size_t i = 0; i < sources.size(); ++i) {
+      candidates.push_back(Candidate{hashVoxel(sources[i].cell - index_offsets[rank]),
+                                     static_cast<int32_t>(i), static_cast<uint8_t>(rank)});
+    }
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.key != b.key) return a.key < b.key;
+    return a.rank < b.rank;
+  });
+
+  // 3) One slice per distinct cell, in sorted order.
+  std::vector<uint64_t> cell_keys;
+  index->nodes.reserve(candidates.size());
+  for (size_t i = 0; i < candidates.size();) {
+    const uint64_t key = candidates[i].key;
+    index->cell_begin.push_back(static_cast<int32_t>(index->nodes.size()));
+    size_t j = i;
+    while (j < candidates.size() && candidates[j].key == key) {
+      const Source& source = sources[static_cast<size_t>(candidates[j].source)];
+      NeighborNode node;
+      node.voxel = source.voxel;
+      node.centroid = source.centroid;
+      node.rank = candidates[j].rank;
+      index->nodes.push_back(node);
+      ++j;
+    }
+    index->cell_count.push_back(static_cast<int32_t>(j - i));
+    cell_keys.push_back(key);
+    i = j;
+  }
+
+  // 4) Flat open-addressed cell table (same shape as QueryIndex).
+  size_t capacity = 16;
+  while (capacity < 2 * cell_keys.size()) capacity <<= 1;
+  index->mask = capacity - 1;
+  index->keys.assign(capacity, 0);
+  index->cell_of_slot.assign(capacity, -1);
+  for (size_t c = 0; c < cell_keys.size(); ++c) {
+    uint64_t slot = mixHash(cell_keys[c]) & index->mask;
+    while (index->cell_of_slot[slot] >= 0) slot = (slot + 1) & index->mask;
+    index->keys[slot] = cell_keys[c];
+    index->cell_of_slot[slot] = static_cast<int32_t>(c);
+  }
+  neighbors_ = std::move(index);
+}
+
+const VoxelMap::NeighborIndex& VoxelMap::neighborIndex() const {
+  if (!neighbors_) buildNeighborIndex();
+  return *neighbors_;
+}
+
+const Voxel* VoxelMap::resolveFast(const Vector3d& point) const {
+  const NeighborIndex& index = neighborIndex();
+  if (index.nodes.empty()) return nullptr;
+  const uint64_t key = hashOf(point);
+  uint64_t slot = mixHash(key) & index.mask;
+  int32_t cell = -1;
+  while (true) {
+    const int32_t candidate = index.cell_of_slot[slot];
+    if (candidate < 0) return nullptr;
+    if (index.keys[slot] == key) {
+      cell = candidate;
+      break;
+    }
+    slot = (slot + 1) & index.mask;
+  }
+  const size_t begin = static_cast<size_t>(index.cell_begin[static_cast<size_t>(cell)]);
+  const size_t count = static_cast<size_t>(index.cell_count[static_cast<size_t>(cell)]);
+  // voxelAtFast(point) first: the voxel that *contains* the point wins even if a
+  // neighbour's centroid is closer (that is the reference behaviour, because the
+  // solver asks for the containing voxel before the fallback).
+  if (count > 0 && index.nodes[begin].rank == 0) return index.nodes[begin].voxel;
+  double best_sq = std::numeric_limits<double>::max();
+  const Voxel* best = nullptr;
+  for (size_t k = begin; k < begin + count; ++k) {
+    const NeighborNode& node = index.nodes[k];
+    const double sq = (point - node.centroid).squaredNorm();
+    if (sq < best_sq) {
+      best_sq = sq;
+      best = node.voxel;
+    }
+  }
+  return best;
 }
 
 const Voxel* VoxelMap::nearestObservedVoxelFast(const Vector3d& point) const {

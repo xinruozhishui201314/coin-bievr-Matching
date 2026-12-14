@@ -9,6 +9,7 @@
 #include <cmath>
 #include <memory>
 #include <unordered_map>
+#include <thread>
 
 namespace bievr {
 void PipelineConfig::expandPreset() {
@@ -235,7 +236,13 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     }
   }
   std::vector<std::unique_ptr<Level>> levels(static_cast<size_t>(num_levels));
-  for (int l = num_levels - 1; l >= 0; --l) {  // coarse -> fine
+  // The levels are independent: separate maps, separate source samples. They are
+  // built concurrently, one level per worker (and each map integrator is then
+  // left single-threaded, so the two cores are shared between levels instead of
+  // oversubscribed within one map). Nothing here depends on the schedule: every
+  // level is built from the same input with the same code, and both the map build
+  // and the thinning are thread-count independent (tested).
+  const auto buildLevel = [&](int l) {
     const double voxel = config.voxel_size * std::pow(scale, l);
     const double pixel = std::max(1e-3, voxel * pixel_ratio);
     const double delta =
@@ -250,7 +257,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     map_config.min_inplane_ratio = config.min_inplane_ratio;
     map_config.smooth_radius = std::max(1, config.smooth_radius);
     map_config.use_intensity = use_intensity;
-    map_config.max_threads = config.max_threads;
+    map_config.max_threads = 1;  // the level loop itself is the parallelism here
 
     levels[static_cast<size_t>(l)] = std::make_unique<Level>(voxel, pixel, delta, map_config);
     Level& level = *levels[static_cast<size_t>(l)];
@@ -271,6 +278,30 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
     gridThin(source, use_intensity ? &source_values : nullptr, voxel * config.source_leaf_scale,
              config.max_source_points, level.source,
              use_intensity ? &level.intensity : nullptr);
+  };
+  {
+    int level_threads = (config.max_threads > 0)
+                            ? config.max_threads
+                            : static_cast<int>(std::thread::hardware_concurrency());
+    if (level_threads <= 0) level_threads = 1;
+    level_threads = std::min(level_threads, num_levels);
+    if (level_threads <= 1) {
+      for (int l = num_levels - 1; l >= 0; --l) buildLevel(l);
+    } else {
+      std::atomic<int> next_level{0};
+      std::vector<std::thread> pool;
+      pool.reserve(static_cast<size_t>(level_threads));
+      for (int t = 0; t < level_threads; ++t) {
+        pool.emplace_back([&]() {
+          while (true) {
+            const int l = next_level.fetch_add(1);
+            if (l >= num_levels) break;
+            buildLevel(l);
+          }
+        });
+      }
+      for (std::thread& thread : pool) thread.join();
+    }
   }
 
   timing.map_build_ms = ms_since(map_build_start);

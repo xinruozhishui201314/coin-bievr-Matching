@@ -1389,6 +1389,8 @@ difference is inside the seed noise, but it *is* a difference.
 
 ### 12.6 Presets, and what they actually cost
 
+*(Superseded by 13.7 - the solver changes of round 11 moved every number here.)*
+
 Three operating points (`PipelineConfig::makePreset`, or set `preset` and let
 `align()` expand it). Every number below is 7 scenes x 2 target sizes x 3 seeds,
 0.5 m / 5 deg prior, mean translation error and mean wall clock on 2 vCPU:
@@ -1444,3 +1446,166 @@ next thing to build, not something this round can measure.
 What this round *did* buy, without touching accuracy: **2.6x** on the default
 path (12.3 s -> 4.6 s park, same pose to the last bit), plus the profile that
 says where the rest of the time is.
+
+## 13. Round 11: the solver was throwing away four out of five linearisations
+
+Round 10 got the default path from 12.3 s to 4.8 s. This round asked the obvious
+next question - *where inside the solver does the remaining time go?* - and the
+answer was not "the arithmetic".
+
+### 13.1 What the counters said
+
+Instrumenting `Solver::linearize` per alignment (park, single scan, 4 levels,
+one refinement) gave **188 linearisations for 40 accepted steps**, i.e. 4.7
+passes per useful step. The histogram of rejections was flat over the retry
+index (25, 25, 22, 13, 10, 7, 5, 4, 4, 4, 4), so the waste was not only the
+"give-up" tail of each level: the damping loop was hunting for an acceptable
+step, one doubling at a time, up to `lm_max_iterations = 20`.
+
+Two independent leaks:
+
+1. **Every accepted step re-linearised.** The trial step evaluated the cost at
+   the new pose (`linearize(T_new, nullptr, nullptr, ...)`) and, on acceptance,
+   the loop called `linearize(T, &H, &b, ...)` again at that same pose to get the
+   normal equations. Measured earlier in round 10: assembling H and b is
+   **free** relative to the lookups (9.77 vs 9.81 ms per pass), so that second
+   pass produced values the first one could have produced.
+2. **Damping doubled per rejection.** Reaching a step small enough to decrease
+   the cost took 3-4 rejections, each a full pass over the cloud.
+
+### 13.2 What changed
+
+| change | effect | exact? |
+|---|---|---|
+| the trial linearisation assembles the normal equations; an accepted step reuses them | one pass per iteration instead of two | **bit-identical** (same points, same pose, same sums) |
+| no final "diagnostic" linearisation: the loop keeps the cost, counters, H and b of the last trial | one pass per level | bit-identical |
+| damping x4 on rejection, `lm_max_iterations` 20 -> 8 | 4.7 -> 1.4 passes per accepted step | changes the accepted steps slightly (13.4) |
+| per-cell candidate list for the 7-voxel fallback (`NeighborIndex` + `resolveFast`) | one hash probe instead of up to 8, and the candidates carry their centroids so the big `Voxel` struct is not dereferenced to compare them | **bit-identical** (13.3) |
+| pyramid levels built concurrently (they are independent maps) | build 0.35 -> 0.25 s on 2 cores | bit-identical |
+
+### 13.3 The fallback was eight probes, now it is one
+
+BIEVR's fallback asks for the observed voxel with the closest centroid among the
+cell containing the point and its six face neighbours. That is seven hash probes
+**and up to seven dereferences of a `Voxel`** (several hundred bytes, six heap
+images) per source point per iteration - and it is taken by roughly half of the
+points at the finest level, more at coarse ones.
+
+The candidate *set* of a cell depends only on the cell, so `VoxelMap::integrate`
+now builds a `NeighborIndex`: for every cell that has an observed voxel among its
+seven candidates, the list of them, in probe order, as `{voxel*, centroid, rank}`
+records. Lookup is one open-addressed probe plus a walk of at most seven
+contiguous 48-byte records. `resolveFast(p)` reproduces the reference
+`voxelAt(p) ?: nearestObservedVoxel(p)` **exactly** - including the case the
+naive rewrite gets wrong, where the point is inside its own (observed) voxel but
+a neighbour's centroid is closer, because `voxelAt` wins there. That case is
+exercised on purpose by the new test `fallback_resolution_matches_the_reference_path`.
+
+`VoxelMap::Entry` gained the voxel's integer cell index for this (so the six
+face neighbours can be addressed without inverting the Morton hash).
+
+### 13.4 A data race that round 10 had been winning by luck
+
+The flat indices are `mutable` and were built lazily on the first query - inside
+the solver's *parallel* point loop. Two threads could both see a null index,
+both build one, and a third could read a half-built table. In round 10 this
+happened not to crash, but it is not deterministic: with the new neighbour index
+it showed up as a 1e-4 pose difference between two identical alignments (caught
+by `api_facade_matches_free_function`). Both indices are now built at the end of
+`integrate()`, where the map is final and single-threaded.
+
+### 13.5 The cost of the damping change, measured
+
+The damping schedule is the one change here that does not preserve the result
+bit for bit, so it was swept over the reference table (3 seeds, 7 scenes, 1 and
+5 scan targets, 0.5 m / 5 deg prior). `x4 / 8` was chosen over `x8 / 4`
+(street 2.55 mm) and over the old `x2 / 20` (2x slower, 13.6):
+
+| scene | scans | round 10 | now |
+|---|---|---|---|
+| park | 1 | 1.56 mm / 4.8 s | 1.36 / 1.30 s |
+| park | 5 | 0.96 / 5.2 s | 1.45 / 2.15 s |
+| street | 1 | 1.34 / 3.8 s | 1.70 / 1.44 s |
+| street | 5 | 0.97 / 3.5 s | 1.21 / 2.23 s |
+| multi | 1 | 1.51 / 6.4 s | 1.16 / 1.64 s |
+| multi | 5 | 0.31 / 5.6 s | 0.32 / 2.56 s |
+| industrial | 1 | 1.59 / 2.5 s | 1.56 / 0.79 s |
+| industrial | 5 | 0.63 / 2.7 s | 0.63 / 1.69 s |
+| grove | 1 | 1.21 / 5.8 s | 1.14 / 1.60 s |
+| grove | 5 | 1.02 / 6.0 s | 1.07 / 3.04 s |
+| corridor | 1 | 49.88 (3/3) | **30.62 (3/3)** |
+| corridor | 5 | 162.71 (1/3) | 121.63 (1/3) |
+| openfield | 1 | 202.97 (1/3) | 223.44 (0/3) |
+| openfield | 5 | 200.36 (1/3) | 192.47 (0/3) |
+
+Structured sum 11.10 -> 11.60 mm (+4.5 %, i.e. inside the seed spread; four rows
+better, four worse), speed 2.5x. The degenerate scenes stay degenerate, as they
+always have.
+
+### 13.6 Three rounds, one table
+
+Same harness (park / street / multi / industrial, single scan, default config).
+The round 9 column is the single-run profile of 12.1; rounds 10 and 11 are the
+3-seed means of the tables above (a single seed can be 30-40 % off, e.g. multi
+measures 1.6 s averaged and 2.4 s on one seed):
+
+| scene | round 9 | round 10 | round 11 | total |
+|---|---|---|---|---|
+| park | 12.3 s | 4.8 s | **1.30 s** | 9.5x |
+| street | 9.7 s | 3.8 s | **1.44 s** | 6.7x |
+| multi | 17.0 s | 6.4 s | **1.64 s** | 10.4x |
+| industrial | 6.0 s | 2.5 s | **0.79 s** | 7.6x |
+
+Within one alignment the time is now roughly: map build 0.17-0.30 s (four levels,
+built concurrently), the yaw sweep and its two candidate refinements 0.2-1.3 s
+(multi is the worst case: its sweep takes four times longer than park's), the
+direct refinement 0.15-0.65 s, cylinders and the point-plane index 0.02-0.03 s,
+metrics 0.05 s. The sweep is now the largest single item, which is why 13.9 lists
+it as the next target.
+
+### 13.7 Presets after this round (3 seeds, both scan counts)
+
+| scene | scans | accurate | balanced | realtime |
+|---|---|---|---|---|
+| park | 1 | 1.36 / 1.30 s | 2.14 / 0.49 s | 3.78 / 0.28 s |
+| park | 5 | 1.45 / 2.15 s | 0.91 / 0.86 s | 5.22 (2/3) / 0.60 s |
+| street | 1 | 1.70 / 1.44 s | 1.98 / 0.61 s | 2.22 / 0.31 s |
+| street | 5 | 1.21 / 2.23 s | 1.55 / 0.86 s | 6.33 / 0.58 s |
+| multi | 1 | 1.16 / 1.64 s | 2.02 / 0.67 s | 1.97 / 0.38 s |
+| multi | 5 | 0.32 / 2.56 s | 1.27 / 1.09 s | 0.98 / 0.70 s |
+| industrial | 1 | 1.56 / 0.79 s | 1.80 / 0.32 s | 2.74 / 0.22 s |
+| industrial | 5 | 0.63 / 1.69 s | 1.68 / 0.63 s | 3.44 / 0.44 s |
+| grove | 1 | 1.14 / 1.60 s | 1.06 / 0.56 s | 2.91 / 0.35 s |
+| grove | 5 | 1.07 / 3.04 s | 0.90 / 1.18 s | 1.57 / 0.74 s |
+
+`kRealtime` is now **0.22-0.74 s with 2-6 mm** and (unlike round 10) 3/3 on
+street and grove; `kBalanced` is 0.32-1.18 s at 0.9-2.0 mm, 3/3 everywhere.
+
+### 13.8 Threads again
+
+1 thread vs 2 (park / multi, single scan): accurate 2433 -> 1296 and
+3292 -> 1637 ms (1.9-2.0x); realtime 440 -> 283 and 607 -> 380 ms (1.6x, the
+fixed costs - cylinders, point planes, metrics - do not parallelise).
+
+### 13.9 Where it stands, and what is left
+
+**Against the 100 ms target**: the default path is 1.3-1.6 s on this 2-vCPU
+container, the fastest preset 0.22-0.38 s. With the measured scaling (~1.9x per
+doubling of cores up to the point where the serial stages dominate) 8 cores would
+put `kRealtime` at roughly 100-150 ms and `kAccurate` at 0.4-0.5 s. The remaining
+serial floor of a single alignment is now the *fixed* work: map build 0.1-0.25 s
+and the sweep's candidate refinements; both are removed by a scan-to-map
+pipeline that builds the map once and keeps it, which is the next real step and
+the only one that puts the accurate path near 100 ms.
+
+What is left on the table, in the order I would take it:
+
+1. **scan-to-map reuse** (`Pipeline::prepare` + per-frame `register`): removes
+   0.1-0.25 s per frame and makes `kAccurate` viable at frame rate.
+2. **correspondence caching across iterations**: the lookup is still ~40 % of a
+   pass; caching the resolved voxel per point while it stays inside the same
+   pixel would cut it further, at the price of a (documented) semantic change.
+3. **the sweep**: two candidate refinements cost 0.3-0.5 s. Scoring candidates
+   on two levels, or refining only their best, is worth another 20-30 % - but
+   round 10 measured how easily a cheaper hypothesis test loses a whole scene
+   (209 mm on street), so it needs the same 3-seed treatment.
