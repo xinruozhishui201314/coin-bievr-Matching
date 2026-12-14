@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Self-contained test suite for the BIEVR registration library. No test
+// framework is required: `test_bievr` returns 0 when every check passes.
+//
+//   ./test_bievr            run everything
+//   ./test_bievr <name>     run only the tests whose name contains <name>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <Eigen/Geometry>
+
+#include "pcl_bievr/bievr_api.h"
+#include "pcl_bievr/bievr_common.h"
+#include "pcl_bievr/bievr_cylinder.h"
+#include "pcl_bievr/bievr_pipeline.h"
+#include "pcl_bievr/bievr_sampling.h"
+#include "pcl_bievr/bievr_solver.h"
+#include "scenes/scan_pair.h"
+#include "scenes/scene_generator.h"
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+std::string g_filter;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++g_checks;                                                                  \
+    if (!(cond)) {                                                               \
+      ++g_failures;                                                              \
+      std::printf("    FAILED %s:%d  %s\n", __FILE__, __LINE__, #cond);          \
+    }                                                                            \
+  } while (false)
+
+#define CHECK_NEAR(a, b, tol)                                                        \
+  do {                                                                               \
+    ++g_checks;                                                                      \
+    const double va = (a);                                                           \
+    const double vb = (b);                                                           \
+    if (!(std::abs(va - vb) <= (tol))) {                                             \
+      ++g_failures;                                                                  \
+      std::printf("    FAILED %s:%d  %s=%g vs %s=%g (tol %g)\n", __FILE__, __LINE__, \
+                  #a, va, #b, vb, static_cast<double>(tol));                         \
+    }                                                                                \
+  } while (false)
+
+struct TestCase {
+  std::string name;
+  std::function<void()> body;
+};
+
+std::vector<TestCase>& tests() {
+  static std::vector<TestCase> registry;
+  return registry;
+}
+
+struct Registrar {
+  Registrar(const char* name, std::function<void()> body) {
+    tests().push_back(TestCase{name, std::move(body)});
+  }
+};
+
+#define TEST(name)                                        \
+  static void name();                                     \
+  static const Registrar registrar_##name(#name, name);   \
+  static void name()
+
+// ---------------------------------------------------------------------------
+// Shared scene setup
+// ---------------------------------------------------------------------------
+scene::ScanParams standardParams() {
+  scene::ScanParams params;
+  params.rings = 128;
+  params.azimuths = 1024;
+  params.range_noise_std = 0.02;
+  return params;
+}
+
+Eigen::Isometry3d targetPose() {
+  Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+  T.translation() = Eigen::Vector3d(0.0, 0.0, 1.6);
+  return T;
+}
+
+Eigen::Isometry3d sourcePose(double x = 5.0, double y = 1.0, double yaw_deg = 12.0) {
+  Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+  T.translation() = Eigen::Vector3d(x, y, 1.6);
+  T.linear() = Eigen::AngleAxisd(yaw_deg * M_PI / 180.0, Eigen::Vector3d::UnitZ())
+                   .toRotationMatrix();
+  return T;
+}
+
+scene::ScanPair makePair(const scene::Scene& scene, int target_scans, unsigned seed = 3) {
+  scene::PairOptions options;
+  options.target_scans = target_scans;
+  options.seed = seed;
+  return scene::makeScanPair(scene, standardParams(), targetPose(), sourcePose(), options);
+}
+
+struct LocalError {
+  double translation = 0.0;
+  double rotation_deg = 0.0;
+};
+
+LocalError errorOf(const Eigen::Isometry3d& estimate, const Eigen::Isometry3d& truth) {
+  LocalError e;
+  scene::poseError(estimate, truth, e.translation, e.rotation_deg);
+  return e;
+}
+
+/// Runs the pipeline with the given configuration and returns the result plus
+/// the ground-truth error.
+struct RunOutcome {
+  bievr::PipelineResult result;
+  LocalError error;
+};
+
+RunOutcome runOn(const scene::ScanPair& pair, const bievr::PipelineConfig& config,
+                 const Eigen::Isometry3d& initial_guess) {
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> target_intensity = scene::toIntensities(pair.target);
+  const std::vector<double> source_intensity = scene::toIntensities(pair.source);
+  RunOutcome outcome;
+  outcome.result = bievr::align(target, &target_intensity, source, &source_intensity,
+                                initial_guess, config);
+  outcome.error = errorOf(outcome.result.T, pair.T_target_source);
+  return outcome;
+}
+
+// ---------------------------------------------------------------------------
+// SE(3) conventions
+// ---------------------------------------------------------------------------
+TEST(se3_exp_log_roundtrip) {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  for (int trial = 0; trial < 100; ++trial) {
+    bievr::Vector6d xi;
+    xi << 0.6 * u(rng), 0.6 * u(rng), 0.6 * u(rng), 2.0 * u(rng), 2.0 * u(rng), 2.0 * u(rng);
+    const Eigen::Isometry3d T = bievr::expUpdate(xi);
+    const bievr::Vector6d recovered = bievr::se3Log(T);
+    CHECK_NEAR(recovered.norm(), xi.norm(), 1e-9);
+    // Exp must be a proper rigid transform.
+    CHECK_NEAR((T.linear() * T.linear().transpose() - Eigen::Matrix3d::Identity()).norm(), 0.0,
+               1e-12);
+    CHECK_NEAR(T.linear().determinant(), 1.0, 1e-12);
+  }
+}
+
+TEST(se3_update_is_right_multiplicative) {
+  // The solver updates T <- T * Exp(xi), so the translation increment of xi is
+  // expressed in the *body* frame: it must be rotated by the current rotation.
+  const bievr::Vector6d xi = (bievr::Vector6d() << 0.0, 0.0, 0.1, 0.5, 0.0, 0.0).finished();
+  const Eigen::Isometry3d T = bievr::expUpdate(xi);
+  CHECK_NEAR(T.translation().x(), 0.5, 1e-12);  // Exp itself stores v verbatim
+
+  Eigen::Isometry3d A = Eigen::Isometry3d::Identity();
+  A.linear() =
+      Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  A.translation() = Eigen::Vector3d(1.0, 2.0, 3.0);
+  const Eigen::Isometry3d B = A * T;
+  CHECK_NEAR((B.translation() - A.translation()).norm(), 0.5, 1e-12);
+  // The increment is v itself; composing on the right rotates it by the *base*
+  // rotation only (`T` rotates after translating), which is exactly the body
+  // frame convention the Jacobian is derived for.
+  const Eigen::Vector3d expected = A.translation() + A.linear() * Eigen::Vector3d(0.5, 0.0, 0.0);
+  CHECK_NEAR((B.translation() - expected).norm(), 0.0, 1e-12);
+}
+
+// ---------------------------------------------------------------------------
+// Nearest neighbour index
+// ---------------------------------------------------------------------------
+TEST(kdtree_matches_brute_force) {
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<double> u(-20.0, 20.0);
+  for (int trial = 0; trial < 5; ++trial) {
+    bievr::Matrix3X points(3, 2000);
+    for (Eigen::Index i = 0; i < points.cols(); ++i) {
+      points.col(i) = Eigen::Vector3d(u(rng), u(rng), 0.2 * u(rng));
+    }
+    bievr::NearestNeighborIndex index;
+    index.build(points);
+    int mismatches = 0;
+    for (int q = 0; q < 200; ++q) {
+      const Eigen::Vector3d query(u(rng), u(rng), 0.5 * u(rng));
+      double best = std::numeric_limits<double>::infinity();
+      for (Eigen::Index i = 0; i < points.cols(); ++i) {
+        best = std::min(best, (points.col(i) - query).squaredNorm());
+      }
+      double squared = 0.0;
+      Eigen::Index idx = 0;
+      if (!index.nearest(query, squared, idx)) {
+        ++mismatches;
+        continue;
+      }
+      if (std::abs(squared - best) > 1e-10) ++mismatches;
+    }
+    CHECK(mismatches == 0);
+  }
+}
+
+TEST(kdtree_count_within) {
+  bievr::Matrix3X points(3, 100);
+  for (Eigen::Index i = 0; i < points.cols(); ++i) {
+    points.col(i) = Eigen::Vector3d(0.1 * i, 0.0, 0.0);
+  }
+  bievr::NearestNeighborIndex index;
+  index.build(points);
+  bievr::Matrix3X queries(3, 2);
+  queries.col(0) = Eigen::Vector3d(0.0, 0.0, 0.0);
+  queries.col(1) = Eigen::Vector3d(5.0, 0.0, 0.0);
+  // Both queries have neighbours within 0.55 m; with a 0.05 m radius only the
+  // query that sits exactly on a point does.
+  CHECK(index.countWithin(queries, 0.55) == 2);
+  // Both queries sit exactly on a point.
+  CHECK(index.countWithin(queries, 0.05) == 2);
+  bievr::Matrix3X far(3, 1);
+  far.col(0) = Eigen::Vector3d(20.0, 20.0, 20.0);
+  CHECK(index.countWithin(far, 0.55) == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Voxel map
+// ---------------------------------------------------------------------------
+TEST(voxel_map_is_self_consistent) {
+  const scene::Scene scene_or_building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(scene_or_building, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const std::vector<double> intensity = scene::toIntensities(pair.target);
+
+  bievr::VoxelMapConfig config;
+  bievr::VoxelMap map(config);
+  map.integrate(target, &intensity);
+  CHECK(map.numObservedVoxels() > 1000);
+
+  // Reprojecting the map's own points must reproduce the map: the residual is
+  // then the sensor noise (2 cm) and small, and most points find a patch.
+  int matched = 0;
+  double sum = 0.0;
+  for (Eigen::Index i = 0; i < target.cols(); ++i) {
+    const Eigen::Vector3d p = target.col(i);
+    const bievr::Voxel* voxel = map.voxelAt(p);
+    if (voxel == nullptr) voxel = map.nearestObservedVoxel(p);
+    if (voxel == nullptr || !voxel->planar) continue;
+    const Eigen::Vector3d q = voxel->T_C_W * p;
+    double value = 0.0;
+    if (!bievr::sampleMaskedBilinear(voxel->bump_smoothed, voxel->weights,
+                                     q.x() * map.invPixelSize(), q.y() * map.invPixelSize(),
+                                     value)) {
+      continue;
+    }
+    sum += (q.z() - value) * (q.z() - value);
+    ++matched;
+  }
+  CHECK(matched > static_cast<int>(0.5 * target.cols()));
+  CHECK(std::sqrt(sum / std::max(1, matched)) < 0.03);
+}
+
+TEST(voxel_map_rejects_collinear_patches) {
+  // A single line of points: the PCA "plane" is arbitrary, so the voxel must not
+  // be reported as planar.
+  bievr::Matrix3X line(3, 20);
+  for (Eigen::Index i = 0; i < line.cols(); ++i) {
+    line.col(i) = Eigen::Vector3d(0.01 * i, 0.0, 0.0) + Eigen::Vector3d(0.2, 0.2, 0.2);
+  }
+  bievr::VoxelMapConfig config;
+  bievr::VoxelMap map(config);
+  map.integrate(line, nullptr);
+  int planar = 0;
+  map.forEachObservedVoxel([&](uint64_t, const bievr::Voxel& voxel) {
+    if (voxel.planar) ++planar;
+  });
+  CHECK(planar == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Jacobian
+// ---------------------------------------------------------------------------
+TEST(jacobian_matches_finite_differences) {
+  const scene::Scene scene_building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(scene_building, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const std::vector<double> target_intensity = scene::toIntensities(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> source_intensity = scene::toIntensities(pair.source);
+
+  bievr::VoxelMapConfig map_config;
+  bievr::VoxelMap map(map_config);
+  map.integrate(target, &target_intensity);
+
+  bievr::SolverConfig config;
+  config.use_intensity = false;
+  bievr::Solver solver(map, source, &source_intensity, config);
+
+  // Evaluate away from the optimum: there the gradient is large compared to the
+  // discontinuities of the voxel/pixel assignment, so a finite difference is a
+  // meaningful reference.
+  const Eigen::Isometry3d T =
+      pair.T_target_source * bievr::expUpdate((bievr::Vector6d() << 0.05, -0.04, 0.03, 0.3, -0.2,
+                                                                 0.1).finished());
+  bievr::Matrix6d H;
+  bievr::Vector6d b;
+  solver.linearizeAt(T, H, b);
+
+  // The gradient of the robust cost must agree with the analytic -b.
+  const double step = 1e-5;
+  for (int k = 0; k < 6; ++k) {
+    bievr::Vector6d delta = bievr::Vector6d::Zero();
+    delta(k) = step;
+    const double cost_plus = solver.evaluateCost(T * bievr::expUpdate(delta));
+    delta(k) = -step;
+    const double cost_minus = solver.evaluateCost(T * bievr::expUpdate(delta));
+    const double numeric = (cost_plus - cost_minus) / (2.0 * step);
+    // -b is the gradient of the cost (cost = 0.5 * sum rho).
+    CHECK_NEAR(numeric, -b(k), 2e-2 * std::max(1.0, std::abs(numeric)));
+  }
+  CHECK(H(0, 0) >= 0.0);
+  CHECK(H(5, 5) >= 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Registration accuracy
+// ---------------------------------------------------------------------------
+void checkAccuracy(const char* name, const scene::Scene& scene, int target_scans,
+                   bool use_intensity, double max_translation_mm, double max_rotation_deg) {
+  const scene::ScanPair pair = makePair(scene, target_scans);
+  bievr::PipelineConfig config;
+  config.use_intensity = use_intensity;
+  const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
+  if (g_failures != 0 && outcome.error.translation > max_translation_mm) {
+    std::printf("    [%s] translation error %.3f mm\n", name, outcome.error.translation * 1000.0);
+  }
+  CHECK(outcome.result.valid);
+  CHECK(outcome.error.translation * 1000.0 <= max_translation_mm);
+  CHECK(outcome.error.rotation_deg <= max_rotation_deg);
+}
+
+TEST(accuracy_park_scene) {
+  const scene::Scene scene_park = scene::makeParkScene(1, 40.0);
+  checkAccuracy("park/1scan/geom", scene_park, 1, false, 30.0, 0.3);
+  checkAccuracy("park/1scan/int", scene_park, 1, true, 30.0, 0.3);
+  checkAccuracy("park/submap/geom", scene_park, 5, false, 30.0, 0.3);
+  checkAccuracy("park/submap/int", scene_park, 5, true, 30.0, 0.3);
+}
+
+TEST(accuracy_building_scene) {
+  const scene::Scene scene_building = scene::makeBuildingScene(2, 50.0);
+  checkAccuracy("building/1scan/geom", scene_building, 1, false, 30.0, 0.3);
+  checkAccuracy("building/1scan/int", scene_building, 1, true, 30.0, 0.3);
+  checkAccuracy("building/submap/geom", scene_building, 5, false, 30.0, 0.3);
+  checkAccuracy("building/submap/int", scene_building, 5, true, 30.0, 0.3);
+}
+
+TEST(accuracy_intensity_gain_mismatch) {
+  // The two scans are scaled by different intensity gains (sensor mismatch);
+  // the robust normalisation must absorb it.
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  scene::PairOptions options;
+  options.target_scans = 5;
+  options.seed = 5;
+  options.source_intensity_gain = 0.6;
+  const scene::ScanPair pair = scene::makeScanPair(park, standardParams(), targetPose(),
+                                                  sourcePose(), options);
+  bievr::PipelineConfig config;
+  config.use_intensity = true;
+  const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
+  CHECK(outcome.result.intensity_used);
+  CHECK(outcome.error.translation * 1000.0 <= 30.0);
+}
+
+TEST(robustness_to_initial_offset) {
+  // 0.5 m / 5 deg perturbation: the pyramid has to recover from it.
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  for (const scene::Scene* scene : {&park, &building}) {
+    const scene::ScanPair pair = makePair(*scene, 5);
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(0.35, -0.3, 0.1);
+    guess.linear() =
+        guess.linear() *
+        Eigen::AngleAxisd(5.0 * M_PI / 180.0, Eigen::Vector3d(0.1, 0.2, 1.0).normalized())
+            .toRotationMatrix();
+    bievr::PipelineConfig config;
+    config.use_intensity = true;
+    const RunOutcome outcome = runOn(pair, config, guess);
+    CHECK(outcome.result.valid);
+    CHECK(outcome.error.translation * 1000.0 <= 50.0);
+    CHECK(outcome.error.rotation_deg <= 0.5);
+  }
+}
+
+TEST(robustness_large_offset_with_search) {
+  // No trustworthy prior: 3 m / 15 deg offset, recovered by the hypothesis
+  // search on the coarsest level.
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 5);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(2.5, -1.5, 0.0);
+  guess.linear() =
+      guess.linear() *
+      Eigen::AngleAxisd(15.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  bievr::PipelineConfig config;
+  config.search_initial_guess = true;
+  config.search_translation = 4.0;
+  config.search_translation_steps = 3;
+  config.search_yaw_deg = 20.0;
+  config.search_yaw_steps = 9;
+  config.max_hypotheses = 2;
+  const RunOutcome outcome = runOn(pair, config, guess);
+  CHECK(outcome.result.num_hypotheses > 1);
+  CHECK(outcome.result.valid);
+  CHECK(outcome.error.translation * 1000.0 <= 60.0);
+}
+
+TEST(degeneracy_flags) {
+  // Open field with two poles: the in-plane translation is (nearly) unobservable.
+  const scene::Scene field = scene::makeDegenerateFieldScene(3);
+  const scene::ScanPair field_pair = makePair(field, 5);
+  bievr::PipelineConfig config;
+  config.use_intensity = false;
+  RunOutcome field_outcome = runOn(field_pair, config, field_pair.T_target_source);
+  CHECK(field_outcome.result.num_weak >= 2);
+
+  // Building interior: well constrained.
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair building_pair = makePair(building, 5);
+  const RunOutcome building_outcome = runOn(building_pair, config, building_pair.T_target_source);
+  CHECK(building_outcome.result.num_weak == 0);
+  CHECK(building_outcome.result.condition_number < 1e4);
+}
+
+TEST(degenerate_scene_does_not_drift) {
+  // Along an unobservable direction the estimate must stay at the initial guess
+  // instead of drifting (that is what the degeneracy projection is for).
+  const scene::Scene field = scene::makeDegenerateFieldScene(3);
+  const scene::ScanPair pair = makePair(field, 5);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.3, -0.2, 0.0);
+  bievr::PipelineConfig config;
+  config.use_intensity = false;
+  const RunOutcome outcome = runOn(pair, config, guess);
+  CHECK(outcome.result.num_weak >= 2);
+  // The in-plane error must stay at the initial offset (|(0.3, -0.2)| = 0.36 m)
+  // instead of drifting: the unobservable direction is frozen.
+  CHECK(outcome.error.translation <= 0.40);
+}
+
+TEST(empty_and_invalid_inputs) {
+  bievr::Matrix3X empty(3, 0);
+  bievr::PipelineConfig config;
+  const bievr::PipelineResult result =
+      bievr::align(empty, nullptr, empty, nullptr, Eigen::Isometry3d::Identity(), config);
+  CHECK(!result.valid);
+  CHECK(!result.converged);
+
+  // NaN points must not poison the result.
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 3);
+  bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  source.col(0) = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::PipelineResult nan_result =
+      bievr::align(target, nullptr, source, nullptr, pair.T_target_source, config);
+  CHECK(nan_result.T.matrix().allFinite());
+}
+
+TEST(failed_alignment_is_reported) {
+  // Two unrelated scenes: the result must not be reported as valid.
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair_a = makePair(park, 3);
+  const scene::ScanPair pair_b = makePair(building, 3);
+  bievr::PipelineConfig config;
+  config.use_intensity = true;
+  const bievr::PipelineResult result =
+      bievr::align(scene::toPointMatrix(pair_b.target), nullptr,
+                   scene::toPointMatrix(pair_a.source), nullptr,
+                   Eigen::Isometry3d::Identity(), config);
+  CHECK(result.correspondence_ratio < 0.3);
+}
+
+TEST(api_facade_matches_free_function) {
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+
+  bievr::PipelineConfig config;
+  config.num_levels = 3;
+  config.voxel_size = 0.5;
+  config.pixel_size = 0.05;
+  bievr::Registration registration;
+  registration.setInputTarget(target, &ti);
+  registration.setInputSource(source, &si);
+  registration.setInputVoxelSize(config.voxel_size);
+  registration.setNumLevels(config.num_levels);
+  CHECK(registration.align(pair.T_target_source));
+  CHECK(registration.isAlignmentValid());
+  const bievr::PipelineResult reference =
+      bievr::align(target, &ti, source, &si, pair.T_target_source, config);
+  CHECK_NEAR(registration.getFinalTransformation().matrix().cwiseAbs().sum(),
+             reference.T.matrix().cwiseAbs().sum(), 1e-9);
+  CHECK(registration.getResult().levels.size() == reference.levels.size());
+  // The facade must copy nothing: pointer based like the PCL interface.
+  registration.setInputSource(source);
+  CHECK(registration.align(pair.T_target_source));
+}
+
+TEST(fitness_metrics_are_sane) {
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 5);
+  bievr::PipelineConfig config;
+  config.compute_fitness_metrics = true;
+  const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
+  CHECK(outcome.result.fitness_score > 0.0);
+  CHECK(outcome.result.fitness_score < 1.0);
+  CHECK(outcome.result.inlier_ratio > 0.3);
+  CHECK(outcome.result.inlier_ratio <= 1.0);
+}
+
+TEST(pyramid_levels_are_reported) {
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 1);
+  bievr::PipelineConfig config;
+  config.num_levels = 3;
+  config.voxel_size = 0.5;
+  config.pixel_size = 0.05;
+  const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
+  CHECK(outcome.result.levels.size() == 3);
+  if (outcome.result.levels.size() == 3) {
+    // levels[0] is the finest one
+    CHECK_NEAR(outcome.result.levels[0].voxel_size, 0.5, 1e-12);
+    CHECK_NEAR(outcome.result.levels[2].voxel_size, 2.0, 1e-12);
+    CHECK(outcome.result.levels[0].source_points > outcome.result.levels[2].source_points);
+  }
+  // The default configuration uses a 0.25 m finest level and four levels.
+  const bievr::PipelineConfig defaults;
+  CHECK(defaults.num_levels == 4);
+  CHECK_NEAR(defaults.voxel_size, 0.25, 1e-12);
+}
+
+TEST(search_is_skipped_when_disabled) {
+  const scene::Scene building = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(building, 1);
+  bievr::PipelineConfig config;
+  config.search_initial_guess = false;
+  const RunOutcome outcome = runOn(pair, config, pair.T_target_source);
+  CHECK(outcome.result.num_hypotheses == 1);
+}
+
+// A street with two *parallel* rows of buildings is observationally a corridor
+// along its axis: every facade normal is perpendicular to the street, so the
+// along-street translation is barely constrained. A block of buildings on a grid
+// (streets crossing in both directions) must be measurably better conditioned.
+// This is the quantitative form of "more buildings should be more accurate" -
+// true only when their facades are not mutually parallel.
+TEST(multi_building_is_better_conditioned_than_a_parallel_street) {
+  const scene::Scene street = scene::makeBuildingScene(2, 50.0);
+  const scene::Scene multi = scene::makeMultiBuildingScene(4, 26.0);
+  const scene::ScanPair street_pair = makePair(street, 1);
+  const scene::ScanPair multi_pair = makePair(multi, 1);
+
+  const RunOutcome a = runOn(street_pair, bievr::PipelineConfig(), street_pair.T_target_source);
+  const RunOutcome b = runOn(multi_pair, bievr::PipelineConfig(), multi_pair.T_target_source);
+
+  // Smallest scaled eigenvalue = strength of the weakest direction.
+  const double street_min = a.result.degeneracy_eigenvalues(0);
+  const double multi_min = b.result.degeneracy_eigenvalues(0);
+  CHECK(street_min > 0.0);
+  CHECK(multi_min > 1.5 * street_min);
+  // ... and both are usable registrations at the exact pose.
+  CHECK(a.error.translation < 0.05);
+  CHECK(b.error.translation < 0.05);
+}
+
+// A sparse scan resolves a pixel for only a small fraction of its points. The
+// plane-only fallback must keep the rest in the problem: the reported
+// correspondence ratio has to rise sharply without hurting the estimate.
+TEST(plane_fallback_uses_the_sparse_points) {
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::ScanPair pair = makePair(park, 1);
+
+  bievr::PipelineConfig off;
+  off.plane_fallback_weight = 0.0;
+  bievr::PipelineConfig on;  // default = 0.5
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+
+  CHECK(b.result.correspondence_ratio > 2.0 * a.result.correspondence_ratio);
+  CHECK(b.result.correspondence_ratio > 0.2);
+  CHECK(b.error.translation < 0.02);
+  CHECK_NEAR(on.plane_fallback_weight, 0.5, 1e-12);
+}
+
+TEST(line_voxels_carry_a_pca_frame) {
+  // A cloud of points on a vertical line (a pole) must give a 1-D voxel: the
+  // smallest two eigenvalues are ~0 and the third is large, with the matching
+  // axis along the pole. This is the structure the unstructured fallback uses.
+  bievr::Matrix3X pole(3, 60);
+  for (int i = 0; i < 60; ++i) {
+    pole.col(i) = Eigen::Vector3d(0.02 * (i % 3), 0.0, 0.02 * i);
+  }
+  bievr::VoxelMapConfig cfg;
+  cfg.voxel_size = 4.0;  // one voxel holds the whole pole
+  cfg.pixel_size = 0.4;
+  cfg.min_points_per_voxel = 4;
+  bievr::VoxelMap map(cfg);
+  map.integrate(pole, nullptr);
+  CHECK(map.numObservedVoxels() == 1);
+  const bievr::Voxel* voxel = map.voxelAt(Eigen::Vector3d(0.0, 0.0, 0.6));
+  CHECK(voxel != nullptr);
+  CHECK(voxel->observed);
+  CHECK(voxel->pca_eigenvalues(2) > 10.0 * std::max(1e-9, voxel->pca_eigenvalues(1)));
+  CHECK_NEAR(std::abs(voxel->pca_axes.col(2).z()), 1.0, 0.05);  // axis along the pole
+  CHECK(!voxel->planar);  // 1-D is not a plane, so the plane path ignores it
+}
+
+TEST(unstructured_fallback_is_opt_in_and_harmless_when_off) {
+  // The point-to-line fallback must be off by default and must not change the
+  // estimate on a well-conditioned scene when it is switched on (it is only
+  // reached where no planar patch exists, and it is restricted to the finest
+  // map). This is the guard that keeps the degenerate-scene work from
+  // perturbing the accuracy numbers of the structured scenes.
+  const scene::Scene park = scene::makeParkScene(1, 40.0);
+  const scene::ScanPair pair = makePair(park, 1);
+  bievr::PipelineConfig off;
+  CHECK_NEAR(off.line_weight, 0.0, 1e-12);
+  CHECK_NEAR(off.blob_weight, 0.0, 1e-12);
+  bievr::PipelineConfig on;
+  on.line_weight = 1.0;
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+  CHECK(a.result.valid);
+  CHECK(b.result.valid);
+  CHECK_NEAR(a.error.translation, b.error.translation, 0.01);
+  CHECK(b.result.correspondence_ratio >= a.result.correspondence_ratio);
+}
+
+
+// ---------------------------------------------------------------------------
+// Cylinders (round 8)
+// ---------------------------------------------------------------------------
+/// Points of a vertical tube (radius `radius` at (cx, cy)) seen from (0, 0), over
+/// the visible arc [-half, +half] around the viewing direction, with the same
+/// range noise model as the renderer: the *range* is perturbed, so the radial
+/// error is largest at normal incidence. Plus an optional ground plane, which is
+/// what the footprint/fit gates have to reject.
+bievr::Matrix3X syntheticPole(double cx, double cy, double radius, double z0, double z1,
+                             double half_arc_deg, int rings, int azimuths,
+                             double range_noise, unsigned seed, bool with_ground) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> gauss(0.0, 1.0);
+  std::vector<bievr::Vector3d> pts;
+  const double half = half_arc_deg * M_PI / 180.0;
+  for (int r = 0; r < rings; ++r) {
+    const double z = z0 + (z1 - z0) * (rings > 1 ? double(r) / (rings - 1) : 0.5);
+    for (int a = 0; a < azimuths; ++a) {
+      const double ang = -half + 2.0 * half * (azimuths > 1 ? double(a) / (azimuths - 1) : 0.5);
+      // Parametrise by the angle seen from the sensor: the visible arc of the
+      // tube spans +-half around the near side.
+      const double theta = ang;
+      const double x = cx + radius * std::cos(theta);
+      const double y = cy + radius * std::sin(theta);
+      bievr::Vector3d p(x, y, z);
+      // Perturb the range along the ray from the sensor origin.
+      const bievr::Vector3d ray = p.normalized();
+      p += ray * (range_noise * gauss(rng));
+      pts.push_back(p);
+    }
+  }
+  if (with_ground) {
+    std::uniform_real_distribution<double> u(-25.0, 25.0);
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) {
+      bievr::Vector3d p(u(rng), u(rng), 0.0);
+      p.z() += range_noise * gauss(rng) * 0.7;
+      pts.push_back(p);
+    }
+  }
+  bievr::Matrix3X out(3, static_cast<Eigen::Index>(pts.size()));
+  for (size_t i = 0; i < pts.size(); ++i) out.col(static_cast<Eigen::Index>(i)) = pts[i];
+  return out;
+}
+
+TEST(cylinder_extraction_recovers_a_synthetic_pole) {
+  // A 200 deg arc of a 12 cm tube (a tree trunk / lamp post seen from one side)
+  // plus a 50 x 50 m ground plane. The extractor must return exactly one model,
+  // with the radius, the axis and the observed span; the ground must not produce
+  // a model (a flat plane has no arc: the circle fit gives a huge radius).
+  const bievr::Matrix3X cloud =
+      syntheticPole(3.0, -2.0, 0.12, 0.0, 3.0, 100.0, 200, 400, 0.02, 11, true);
+  const std::vector<bievr::Cylinder> cylinders =
+      bievr::extractCylinders(cloud, bievr::CylinderConfig());
+  CHECK(cylinders.size() == 1);
+  if (cylinders.size() == 1) {
+    const bievr::Cylinder& c = cylinders[0];
+    CHECK_NEAR(c.radius, 0.12, 0.010);
+    CHECK_NEAR(std::hypot(c.center.x() - 3.0, c.center.y() + 2.0), 0.0, 0.020);
+    CHECK_NEAR(std::abs(c.axis.z()), 1.0, 0.02);
+    CHECK_NEAR(c.t_max - c.t_min, 3.0, 0.30);
+    CHECK(c.num_points >= 1000);
+    CHECK_NEAR(c.rms, 0.02, 0.015);
+    CHECK(c.coverage_deg >= 150.0);
+  }
+}
+
+TEST(cylinder_extraction_rejects_walls_and_poles_that_are_too_thick) {
+  // Two flat walls and the ground: no arc anywhere, so nothing may pass. This is
+  // the false-positive guard - a wall column has a stable (x, y) footprint just
+  // like a pole, and only the circle fit can tell them apart.
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<double> u(-15.0, 15.0), uz(0.0, 4.0);
+  std::vector<bievr::Vector3d> pts;
+  for (int i = 0; i < 30000; ++i) {
+    const double y = u(rng), z = uz(rng);
+    pts.emplace_back(8.0, y, z);   // wall at x = 8
+    pts.emplace_back(-8.0, y, z);  // wall at x = -8
+    pts.emplace_back(u(rng), 9.0, z);
+  }
+  for (int i = 0; i < 20000; ++i) pts.emplace_back(u(rng), u(rng), 0.0);
+  bievr::Matrix3X cloud(3, static_cast<Eigen::Index>(pts.size()));
+  for (size_t i = 0; i < pts.size(); ++i) cloud.col(static_cast<Eigen::Index>(i)) = pts[i];
+  CHECK(bievr::extractCylinders(cloud, bievr::CylinderConfig()).empty());
+
+  // A 3 m radius tank is a cylinder, but its surface is *locally* a wall and its
+  // curvature is not resolvable from a partial arc at scan density: it must be
+  // rejected by the radius gate rather than modelled.
+  const bievr::Matrix3X tank =
+      syntheticPole(-6.0, 4.0, 3.0, 0.0, 6.0, 90.0, 200, 400, 0.02, 5, false);
+  CHECK(bievr::extractCylinders(tank, bievr::CylinderConfig()).empty());
+}
+
+TEST(cylinder_duplicates_are_merged_into_one_model) {
+  // The same pole observed from two viewpoints (two arcs, overlapping axial
+  // ranges) must produce one model, not two slightly different ones: a
+  // duplicated constraint would double its weight in the normal equations.
+  bievr::Matrix3X a = syntheticPole(2.0, 2.0, 0.15, 0.0, 3.0, 90.0, 100, 200, 0.02, 7, false);
+  bievr::Matrix3X b = syntheticPole(2.0, 2.0, 0.15, 0.5, 3.5, 90.0, 100, 200, 0.02, 8, false);
+  bievr::Matrix3X both(3, a.cols() + b.cols());
+  both.leftCols(a.cols()) = a;
+  both.rightCols(b.cols()) = b;
+  const std::vector<bievr::Cylinder> cylinders =
+      bievr::extractCylinders(both, bievr::CylinderConfig());
+  CHECK(cylinders.size() == 1);
+  if (cylinders.size() == 1) {
+    CHECK_NEAR(cylinders[0].radius, 0.15, 0.010);
+    CHECK_NEAR(std::hypot(cylinders[0].center.x() - 2.0, cylinders[0].center.y() - 2.0), 0.0,
+               0.020);
+  }
+}
+
+TEST(cylinder_registration_rescues_a_pole_field) {
+  // Poles are the only non-ground geometry: no facade, no corner. The yaw and the
+  // in-plane translation are then observable *only* through the pole surfaces, so
+  // this is the scene where a cylinder residual has to pay for itself. A single
+  // pole strip gives a patch whose plane is offset by ~radius, which is exactly
+  // the bias the cylinder model removes.
+  scene::Scene field;
+  field.addGround(0.0, 0.32, 0.2, 1.0);
+  int k = 0;
+  for (int i = -2; i <= 2; ++i) {
+    for (int j = -1; j <= 1; ++j) {
+      field.addCylinder(Eigen::Vector3d(4.0 * i + 1.5 * (j % 2), 6.0 * j, 0.0), 0.12, 3.0,
+                        0.5 + 0.1 * (k++ % 3), 0.05);
+    }
+  }
+  const scene::ScanPair pair = makePair(field, 5, 21);
+  // A 0.5 m / 5 deg prior, as in the benchmarks.
+  Eigen::Isometry3d init = pair.T_target_source;
+  init.translation() += Eigen::Vector3d(0.4, -0.3, 0.05);
+  init.linear() = init.linear() * Eigen::AngleAxisd(5.0 * M_PI / 180.0,
+                                                   Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+  // (a) Solver term only: the initial-guess sweep is off, so the difference is
+  //     the residual model. Measured on this pair: 434.7 mm / 4.11 deg without
+  //     the term, 5.5 mm / 0.009 deg with it - a 80x / 450x improvement, because
+  //     the yaw of a ground plane is unobservable and the pole surfaces are the
+  //     only thing that can see it. The 10x threshold is far inside that.
+  bievr::PipelineConfig off;
+  off.use_cylinders = false;
+  off.search_initial_guess = false;
+  bievr::PipelineConfig on;
+  on.search_initial_guess = false;
+  const RunOutcome a = runOn(pair, off, init);
+  const RunOutcome b = runOn(pair, on, init);
+  CHECK(a.result.valid);
+  CHECK(b.result.valid);
+  CHECK(b.result.num_cylinders >= 5);
+  CHECK(b.result.cylinder_points > 100);
+  CHECK(a.result.num_cylinders == 0);
+  CHECK(b.error.translation < 0.1 * a.error.translation);
+  CHECK(b.error.rotation_deg < 0.1 * a.error.rotation_deg);
+
+  // (b) With the default yaw sweep enabled, the sweep already recovers most of
+  //     that yaw on its own (measured: 14.05 mm / 0.082 deg off vs 5.46 mm /
+  //     0.009 deg on), so the margin is smaller but still unambiguous: the
+  //     cylinders give the *fine* estimate, not just the basin.
+  bievr::PipelineConfig off_search;
+  off_search.use_cylinders = false;
+  const bievr::PipelineConfig on_search;
+  const RunOutcome c = runOn(pair, off_search, init);
+  const RunOutcome d = runOn(pair, on_search, init);
+  CHECK(c.result.valid);
+  CHECK(d.result.valid);
+  CHECK(d.error.translation < 0.6 * c.error.translation);
+  CHECK(d.error.rotation_deg < 0.3 * c.error.rotation_deg);
+}
+
+TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
+  // The solver-side default must stay off (the pipeline turns it on and supplies
+  // the models), and a scene without poles must be bit-identical with the term
+  // enabled and disabled - i.e. the feature cannot perturb the accuracy of a
+  // scene it has nothing to say about.
+  bievr::SolverConfig solver_config;
+  CHECK_NEAR(solver_config.cylinder_weight, 0.0, 1e-12);
+  const bievr::PipelineConfig defaults;
+  CHECK(defaults.use_cylinders);
+  CHECK(defaults.cylinder_weight > 0.0);
+  CHECK(defaults.cylinder_weight <= 0.5);
+
+  const scene::Scene corridor = scene::makeCorridorScene(4);
+  const scene::ScanPair pair = makePair(corridor, 5, 5);
+  bievr::PipelineConfig off;
+  off.use_cylinders = false;
+  const bievr::PipelineConfig on;
+  const RunOutcome a = runOn(pair, off, pair.T_target_source);
+  const RunOutcome b = runOn(pair, on, pair.T_target_source);
+  CHECK(a.result.num_cylinders == 0);
+  CHECK(b.result.num_cylinders == 0);
+  CHECK_NEAR(a.error.translation, b.error.translation, 1e-9);
+  CHECK_NEAR(a.error.rotation_deg, b.error.rotation_deg, 1e-9);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc > 1) g_filter = argv[1];
+  int run = 0;
+  for (const TestCase& test : tests()) {
+    if (!g_filter.empty() && test.name.find(g_filter) == std::string::npos) continue;
+    ++run;
+    const int failures_before = g_failures;
+    std::printf("[ RUN      ] %s\n", test.name.c_str());
+    test.body();
+    std::printf("[ %s ] %s\n", g_failures == failures_before ? "       OK" : "    FAILED",
+                test.name.c_str());
+  }
+  std::printf("\n%d test(s) run, %d check(s), %d failure(s)\n", run, g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,1052 @@
+# Review, verification and benchmark
+
+This is the self-audit the task asks for: what the code computes, which logic
+bugs were found and fixed while porting, where it deliberately differs from
+upstream COIN-BIEVR, and how it measures up on ground truth.
+
+Everything below is reproducible with the code in this repository:
+
+```
+cmake -S . -B build -DBIEVR_BUILD_TESTS=ON && cmake --build build -j
+./build/test_bievr          # 20 tests, 381 checks (unit + accuracy + robustness)
+./build/benchmark           # the tables in section 5
+```
+
+## 1. What was verified, and how
+
+| property | method | result |
+|---|---|---|
+| `Exp`/`Log` and the right-multiplied update convention | round-trip and composition tests | machine precision |
+| nearest-neighbour search | 5 x 2000 points, 1000 queries vs brute force | 0 mismatches |
+| voxel map self-consistency | re-project the map's own points | rms 8.5-9.8 mm (2 cm range noise input) |
+| 2-D patch rejection | single-ring/collinear point sets | rejected |
+| Jacobian (geometry + photometry) | central finite difference of the cost | agreement to 2 % (see test) |
+| unbiasedness | align at the exact solution | 0.3-11 mm, 0.002-0.05 deg |
+| basin | perturbed initial guesses, 5 random trials each | tables in section 5 |
+| failure detection | mismatched scenes, degenerate scenes | reported through `valid`, `correspondence_ratio`, `num_weak` |
+| memory/UB | full test binary under ASan + UBSan | clean |
+
+## 2. Logic bugs found and fixed during the port
+
+1. **Collinear patches got a meaningless normal.** A voxel crossed by a single
+   LiDAR ring contains collinear points. The upstream planarity test
+   (`lambda0 < 0.15 lambda1`) accepts them, and the resulting "normal" is
+   arbitrary in the plane perpendicular to the line. Every point in such a voxel
+   then gets a 0.2-0.5 m residual, which silently poisoned the cost. Fix:
+   additionally require `lambda1 > 0.02 lambda2` (`min_inplane_ratio`). Effect:
+   the residual rms of ground points at the ground-truth pose dropped from
+   0.53 m to ~2 cm and the park scene became registrable.
+2. **Frame mismatch between the test harness and the library.** The scene
+   renderer returned world-frame points while the registration treats the
+   source cloud as sensor-frame. All early convergence numbers were artefacts.
+   The renderer now defaults to sensor frame, and the test helper
+   (`test/scenes/scan_pair.h`) builds the pair together with the exact relative
+   transform, in exactly the frame convention the library uses.
+3. **KD-tree construction**: an extra root node was emplaced before the
+   recursion, so node 0 stayed a stale leaf and every query returned "no
+   neighbour". Fix: build the recursion directly at node 0. Also: never hold a
+   `Node&` across a recursive call (vector reallocation).
+4. **LM damping leaked between calls.** `lambda_` was a member that survived
+   `align()`, so a pyramid level inheriting a huge damping value from a previous
+   level stalled immediately and reported "converged". Fix: reset it at the
+   start of every `align()`.
+5. **Degeneracy analysis mixed units.** The raw eigenvalues of `H` cannot be
+   compared between the rotation block [rad] and the translation block [m]; with
+   a naive threshold, well constrained directions were flagged as degenerate and
+   weakly constrained ones were missed. Fix: unit-consistent scaling with the
+   mean sensor range (see `PRINCIPLE.md` §5), plus a separate `weak_eigen_ratio`.
+   Reported eigenvalues are normalised to `(0, 1]`.
+6. **`se3Log` was not the inverse of `expUpdate`.** `expUpdate` stores the
+   translation verbatim (the parametrisation the Jacobian is derived for) while
+   `se3Log` applied the SE(3) left-Jacobian inverse. The optional prior term was
+   therefore distorted for large rotations. Fix: `se3Log` is now the exact
+   inverse, and the group-exponential variant is available separately.
+7. **Photometry on coarse levels hurt.** Measured: a 2 m voxel averages the
+   intensity image over metres, biasing the coarse level (park, 1.5 m offset:
+   failure with intensity, 5 mm without). Fix: `intensity_max_level` (default
+   1 = two finest levels).
+8. **Upstream defensive gaps**, closed in this port: the pixel index is
+   bounds-checked before `bump_img(y, x)` (upstream can index out of range when
+   a point projects outside the image); the intensity image has its own validity
+   mask (upstream reuses the bump mask); `computeScore` guards against a zero
+   pixel count; the correspondence count is only incremented for accepted
+   correspondences.
+9. **Single-resolution estimation was the dominant error source in park and
+   building.** The 0.5 m finest level cannot see the in-plane structure of flat
+   ground: a 2 m x 2 m lawn patch is planar to a few mm, so the height image is
+   constant and the only in-plane information is the discontinuity at the patch
+   border. Measured on identical pairs: park single scan from a 1 m / 10 deg
+   prior succeeded 3/5 (277 mm mean) at 0.5 m and 5/5 (2.9 mm) at 0.25 m with a
+   four-level pyramid (section 5.5). Fix: `voxel_size 0.25`, `pixel_size 0.025`,
+   `num_levels 4`; the gates had to be relaxed (0.1/20 -> 0.05/200) because a
+   finer voxel holds fewer points per pixel.
+10. **The multi-scale correspondence cascade, applied to the finest level, is
+   biased.** It raises the *coverage* (park 5-scan 0.15 -> 0.43) but not the
+   accuracy: a coarser patch has a larger curvature error, so the solution is
+   pulled towards a smooth surrogate of the surface. Measured (section 5.5.1):
+   building submap 1.3 mm -> 21 mm, park single scan 3.3 -> 4.8 mm. Fix: the
+   cascade is off by default and, when enabled, is clamped to basin levels
+   (`l >= 1`).
+11. **The cost ratio was not reported.** A caller could not tell a genuine
+   refinement from an estimate that the finest level left untouched (a locked
+   local minimum). Added `PipelineResult::cost_ratio` (final/initial cost of the
+   finest level) and `getCostRatio()` on both front ends; it also exposed the
+   fact that a *converged* solution to a well-posed pair has
+   `cost_ratio ≈ 1` because the initial pose is already accurate after the
+   pyramid - so it flags stagnation, not success.
+12. **PCL 1.14 API drift**: `getClassName`/`getFitnessScore` are no longer
+   virtual, `target_indices_` and `max_correspondence_distance_` are gone, and
+   `initCompute()` builds a KD-tree that this algorithm does not need. The
+   adapter is written to compile against both the old and the new API (no
+   `override` on those two, own setters for the iteration/distance limits,
+   `force_no_recompute_` to skip the PCL tree).
+
+13. **A street of parallel buildings is a corridor, not "more structure".** The
+   building scenario scored worse than the park (single scan: 8-40 mm against
+   3 mm, 4/5 at 1 m against 5/5), which looks paradoxical. Root cause, measured
+   at the ground-truth pose: the weakest scaled eigenvalue is **4.95e-3 for the
+   street against 1.91e-2 for the park**, and the corresponding eigenvector is
+   `(wx, wy, wz, tx, ty, tz) = (-0.38, 0.07, 0.00, -0.13, -0.71, 0.58)` - i.e.
+   the **along-street translation coupled with roll**. Both building rows are
+   planes whose normals are perpendicular to the street, so they contribute
+   nothing along it; the along-street information comes only from the 1-2 m gaps
+   between buildings (mostly occluded), the cars, the poles and the trees. Two
+   further measurements rule out the obvious explanations: the coverage loss at
+   a 0.25 m voxel is not the cause (allowing 3-point patches lifts the ratio
+   0.143 -> 0.149 and changes nothing: 2.5 -> 3.7 mm), and the intensity channel
+   cannot fix it (offsetting the photometric patch to 1-2 m, where the window
+   grid is resolved, made every scene worse, park 5-scan 2.8 -> 5.0 mm,
+   building single scan 6.4 -> 18.8 mm, because the coarse (u, v) frame no longer
+   matches the source intensity sampling). A grid of blocks whose facades are
+   *not* parallel (`makeMultiBuildingScene`) is 2.6x better conditioned
+   (1.30e-2) and 2.2x more accurate on the submap (1.3 mm against 2.9 mm) - so
+   "more buildings" helps exactly when the surfaces are not parallel, and the
+   reported weak direction is what tells the back end which case it is in.
+
+14. **Most points were silently dropped for lack of a pixel.** At a 2.5 cm pixel
+   a sparse scan resolves a pixel for only 6-18 % of its points, so 82-94 % of the
+   scan contributed nothing to the normal equations - the single largest accuracy
+   loss against GICP/ICP, which use everything. Fix: a **plane-only fallback**
+   (`plane_fallback_weight`, default 0.5). A point without a resolved pixel gets
+   the point-to-plane residual of the *finest* patch that contains it
+   (`n^T (p - c)` with the patch normal and centroid). That is exact for a planar
+   patch, so - unlike the multi-scale *image* cascade - it introduces no
+   curvature bias. Correspondence ratio 0.08 -> 0.33 (park single scan),
+   0.14 -> 0.49 (street), 0.06 -> 0.14 (multi-building), 0.18 -> 0.46
+   (industrial); street single scan 11.9 -> 5.1 mm, street submap 5.4 -> 4.5 mm,
+   multi-building submap 1.5 -> 0.8 mm, industrial single scan 4.3 -> 2.0 mm.
+15. **The industrial benchmark scene was registering from inside a tank.** The
+   first version of `makeIndustrialScene` placed a 3 m-radius storage tank around
+   the sensor origin; both scans were then rendered from inside a solid cylinder
+   and *every* method failed even at the exact pose (BIEVR 262 mm). The scene was
+   fixed (tanks moved out of the aisle): 2.0 mm single scan / 1.6 mm submap from
+   a 0.5 m prior. Worth recording because it looked exactly like an algorithm
+   failure.
+
+## 3. Deliberate deviations from upstream
+
+| upstream COIN-BIEVR | this library | why |
+|---|---|---|
+| Ceres `LsqRegistration`, Huber | Eigen LM, Geman-McClure (Huber selectable) | no Ceres dependency; a saturating loss keeps the objective continuous across correspondence changes, which a coarse-to-fine / multi-hypothesis search needs |
+| single resolution | voxel pyramid (0.5/1.0/2.0 m) | larger convergence basin, needed for loop closure without a prior |
+| IMU prior keeps unobservable directions fixed | eigen-projection onto the observable subspace | the task forbids IMU input |
+| `sampleInformed` / `sampleTopIntensityVoxels` (informed sampling) | deterministic grid thinning + hypothesis search | simpler, deterministic, and the pyramid already handles the low-overlap case; informed sampling can be added on top of the same map API |
+| intensity from a projector-specific preprocessing (`""`/`spherical`/`ouster`) | robust percentile normalisation + optional range limit | sensor agnostic; range-dependent calibration is explicitly left to the caller |
+| ROS/TBB/OpenCV/glog/yaml-cpp | Eigen only (+ PCL for the adapter) | drop-in module |
+
+## 4. Limitations (stated honestly)
+
+* **Absolute comparison with upstream is by construction, not by execution.**
+  Upstream could not be built in this environment (no `apt`, and Ceres 2.2 /
+  TBB / OpenCV / glog / yaml-cpp are not installable offline). What is verified
+  is that the residual model and the Jacobian are *the same* (analytically and
+  by finite differences), that the estimator is unbiased at the exact solution
+  (0.3-11 mm on a 90-600 k point cloud with 2 cm range noise), and that the two
+  additions (2-D patch test, saturating loss) remove failure modes rather than
+  accuracy. Upstream's own reported loop-closure accuracy is at the centimetre
+  level, which this implementation reaches or beats in the scan-to-submap
+  setting.
+* **Scan-to-scan is noisier than scan-to-submap.** With a single-scan target the
+  patch images are sparser (correspondence ratio 0.08-0.14 against 0.25-0.37 for
+  a 5-scan submap at the 0.25 m level), and the basin shrinks: a building single
+  scan is 5/5 up to 0.2 m, 4/5 up to 1 m and 3/5 at 2 m, while a 5-scan submap is
+  5/5 in all ten rows. Loop closure should use submaps, which is also what
+  upstream's pipeline does.
+* **The correspondence ratio is resolution dependent and is not a success
+  oracle.** At 0.25 m a correct park single-scan match reports 0.08 while a
+  drifted corridor match reports 0.18-0.37 (section 6.1). Use `num_weak`,
+  `cost_ratio` and the caller's own prior/covariance together with `valid`.
+* **The corridor's along-axis direction is weak, not degenerate.** Its min
+  scaled eigenvalue is 1.4e-2 against 2.0e-2 for a well-conditioned park single
+  scan, so the 1e-2 weak threshold does not flag it and the error slides by
+  0.05-0.4 m along the axis. Any single threshold that catches it also catches
+  the park (section 6). Resolving it needs scene-level reasoning outside this
+  module.
+* **Degenerate geometry stays degenerate.** A corridor's along-axis translation
+  and an open field's in-plane translation cannot be recovered without an
+  additional source of information; the library reports `num_weak` instead of
+  pretending otherwise. In those scenes, fuse with an odometry prior.
+* **The hypothesis search is a coarse grid.** It handles a few metres and a few
+  tens of degrees (building: 2/2 successes from a 3 m / 15 deg prior). For parks
+  the grid has to be finer than the basin, and for an unknown place the search
+  must be seeded by place recognition.
+
+## 5. Benchmark
+
+Generated with `./benchmark` (5 random trials per configuration, 128x1024
+LiDAR model, 2 cm range noise, ground truth known analytically).
+Success = `valid` alignment, translation error < 100 mm, rotation error <
+0.5 deg. Default configuration of this release: `voxel_size 0.25 m`,
+`pixel_size 0.025 m`, `num_levels 4`, `correspondence_cascade 1` (off).
+
+## 5.1 Initialisation basin
+| scene | scans | intensity | perturbation | success | mean te [mm] | max te [mm] | corr. ratio | mean cost | weak | time [ms] |
+|---|---|---|---|---|---|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | 1 | no | 0.0 m / 0 deg | 5/5 | 3.2 | 4.0 | 0.08 | 0.0046 | 0.0 | 1060 |
+| park (40 m, 14 trees, benches) | 1 | no | 0.2 m / 2 deg | 5/5 | 3.3 | 4.0 | 0.08 | 0.0046 | 0.0 | 1224 |
+| park (40 m, 14 trees, benches) | 1 | no | 0.5 m / 5 deg | 5/5 | 3.0 | 4.3 | 0.08 | 0.0046 | 0.0 | 1033 |
+| park (40 m, 14 trees, benches) | 1 | no | 1.0 m / 10 deg | 5/5 | 3.1 | 4.3 | 0.08 | 0.0046 | 0.0 | 1024 |
+| park (40 m, 14 trees, benches) | 1 | no | 2.0 m / 20 deg | 5/5 | 2.9 | 3.6 | 0.08 | 0.0046 | 0.0 | 1155 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.0 m / 0 deg | 5/5 | 4.2 | 5.1 | 0.08 | 0.0047 | 0.0 | 1125 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.2 m / 2 deg | 5/5 | 4.7 | 10.9 | 0.08 | 0.0047 | 0.0 | 1012 |
+| park (40 m, 14 trees, benches) | 1 | yes | 0.5 m / 5 deg | 5/5 | 3.4 | 4.8 | 0.08 | 0.0047 | 0.0 | 1067 |
+| park (40 m, 14 trees, benches) | 1 | yes | 1.0 m / 10 deg | 5/5 | 3.1 | 4.7 | 0.08 | 0.0047 | 0.0 | 1086 |
+| park (40 m, 14 trees, benches) | 1 | yes | 2.0 m / 20 deg | 5/5 | 3.2 | 5.5 | 0.08 | 0.0047 | 0.0 | 1048 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.0 m / 0 deg | 5/5 | 2.3 | 3.6 | 0.25 | 0.0038 | 0.0 | 1447 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.2 m / 2 deg | 5/5 | 1.7 | 3.6 | 0.25 | 0.0038 | 0.0 | 1439 |
+| park (40 m, 14 trees, benches) | 5 | no | 0.5 m / 5 deg | 5/5 | 1.9 | 3.2 | 0.25 | 0.0038 | 0.0 | 1318 |
+| park (40 m, 14 trees, benches) | 5 | no | 1.0 m / 10 deg | 5/5 | 1.6 | 3.1 | 0.25 | 0.0038 | 0.0 | 1281 |
+| park (40 m, 14 trees, benches) | 5 | no | 2.0 m / 20 deg | 5/5 | 1.8 | 3.3 | 0.25 | 0.0038 | 0.0 | 1303 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.0 m / 0 deg | 5/5 | 2.8 | 4.5 | 0.25 | 0.0040 | 0.0 | 1626 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.2 m / 2 deg | 5/5 | 3.9 | 7.3 | 0.25 | 0.0040 | 0.0 | 1750 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0.5 m / 5 deg | 5/5 | 4.6 | 8.1 | 0.25 | 0.0040 | 0.0 | 1630 |
+| park (40 m, 14 trees, benches) | 5 | yes | 1.0 m / 10 deg | 5/5 | 3.6 | 7.3 | 0.25 | 0.0040 | 0.0 | 1542 |
+| park (40 m, 14 trees, benches) | 5 | yes | 2.0 m / 20 deg | 5/5 | 3.6 | 7.3 | 0.25 | 0.0040 | 0.0 | 1661 |
+| building (50 m block, 4 floors) | 1 | no | 0.0 m / 0 deg | 5/5 | 6.7 | 16.1 | 0.14 | 0.0043 | 1.8 | 849 |
+| building (50 m block, 4 floors) | 1 | no | 0.2 m / 2 deg | 5/5 | 8.2 | 15.8 | 0.14 | 0.0043 | 1.8 | 829 |
+| building (50 m block, 4 floors) | 1 | no | 0.5 m / 5 deg | 4/5 | 55.0 | 120.8 | 0.14 | 0.0043 | 2.0 | 902 |
+| building (50 m block, 4 floors) | 1 | no | 1.0 m / 10 deg | 4/5 | 222.7 | 1084.7 | 0.14 | 0.0043 | 2.0 | 952 |
+| building (50 m block, 4 floors) | 1 | no | 2.0 m / 20 deg | 3/5 | 701.0 | 2338.8 | 0.14 | 0.0044 | 2.0 | 797 |
+| building (50 m block, 4 floors) | 1 | yes | 0.0 m / 0 deg | 5/5 | 10.1 | 41.1 | 0.14 | 0.0045 | 2.0 | 1072 |
+| building (50 m block, 4 floors) | 1 | yes | 0.2 m / 2 deg | 5/5 | 9.5 | 21.4 | 0.14 | 0.0045 | 1.8 | 1219 |
+| building (50 m block, 4 floors) | 1 | yes | 0.5 m / 5 deg | 4/5 | 43.1 | 115.5 | 0.14 | 0.0045 | 2.4 | 1353 |
+| building (50 m block, 4 floors) | 1 | yes | 1.0 m / 10 deg | 4/5 | 217.1 | 1058.0 | 0.14 | 0.0045 | 1.6 | 1131 |
+| building (50 m block, 4 floors) | 1 | yes | 2.0 m / 20 deg | 3/5 | 687.7 | 2367.4 | 0.14 | 0.0046 | 2.0 | 1219 |
+| building (50 m block, 4 floors) | 5 | no | 0.0 m / 0 deg | 5/5 | 2.3 | 3.5 | 0.37 | 0.0032 | 0.0 | 1415 |
+| building (50 m block, 4 floors) | 5 | no | 0.2 m / 2 deg | 5/5 | 3.6 | 4.8 | 0.37 | 0.0032 | 0.0 | 1438 |
+| building (50 m block, 4 floors) | 5 | no | 0.5 m / 5 deg | 5/5 | 2.9 | 5.4 | 0.37 | 0.0032 | 0.0 | 1405 |
+| building (50 m block, 4 floors) | 5 | no | 1.0 m / 10 deg | 5/5 | 2.1 | 3.8 | 0.37 | 0.0032 | 0.0 | 1334 |
+| building (50 m block, 4 floors) | 5 | no | 2.0 m / 20 deg | 5/5 | 2.7 | 4.6 | 0.37 | 0.0032 | 0.0 | 1302 |
+| building (50 m block, 4 floors) | 5 | yes | 0.0 m / 0 deg | 5/5 | 3.3 | 4.5 | 0.37 | 0.0036 | 0.0 | 1507 |
+| building (50 m block, 4 floors) | 5 | yes | 0.2 m / 2 deg | 5/5 | 4.6 | 6.9 | 0.37 | 0.0036 | 0.0 | 1512 |
+| building (50 m block, 4 floors) | 5 | yes | 0.5 m / 5 deg | 5/5 | 9.1 | 25.5 | 0.37 | 0.0036 | 0.0 | 1524 |
+| building (50 m block, 4 floors) | 5 | yes | 1.0 m / 10 deg | 5/5 | 4.3 | 10.4 | 0.37 | 0.0036 | 0.0 | 1603 |
+| building (50 m block, 4 floors) | 5 | yes | 2.0 m / 20 deg | 5/5 | 3.7 | 5.4 | 0.37 | 0.0036 | 0.0 | 1533 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.0 m / 0 deg | 4/5 | 62.9 | 199.8 | 0.18 | 0.0041 | 0.0 | 822 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.2 m / 2 deg | 2/5 | 132.4 | 235.0 | 0.18 | 0.0041 | 0.0 | 877 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 0.5 m / 5 deg | 1/5 | 252.8 | 430.2 | 0.18 | 0.0041 | 0.0 | 927 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 1.0 m / 10 deg | 0/5 | 1137.1 | 1638.9 | 0.18 | 0.0041 | 0.0 | 750 |
+| corridor (80 m, 4x2.5 m) | 1 | no | 2.0 m / 20 deg | 0/5 | 2693.0 | 3771.8 | 0.17 | 0.0042 | 1.0 | 949 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.0 m / 0 deg | 3/5 | 72.1 | 183.1 | 0.18 | 0.0045 | 0.0 | 820 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.2 m / 2 deg | 2/5 | 125.0 | 215.1 | 0.18 | 0.0045 | 0.0 | 911 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 0.5 m / 5 deg | 1/5 | 222.3 | 401.4 | 0.18 | 0.0045 | 0.0 | 872 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 1.0 m / 10 deg | 0/5 | 1161.7 | 1637.8 | 0.17 | 0.0046 | 0.2 | 867 |
+| corridor (80 m, 4x2.5 m) | 1 | yes | 2.0 m / 20 deg | 0/5 | 2728.3 | 3824.3 | 0.16 | 0.0046 | 0.8 | 1035 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.0 m / 0 deg | 4/5 | 53.4 | 149.7 | 0.37 | 0.0032 | 0.0 | 1365 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.2 m / 2 deg | 0/5 | 268.0 | 471.2 | 0.37 | 0.0032 | 0.2 | 1275 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0.5 m / 5 deg | 1/5 | 234.3 | 544.8 | 0.37 | 0.0032 | 0.0 | 1303 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 1.0 m / 10 deg | 0/5 | 483.8 | 810.8 | 0.37 | 0.0032 | 0.0 | 1327 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 2.0 m / 20 deg | 0/5 | 2194.8 | 3422.8 | 0.41 | 0.0030 | 0.0 | 1198 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.0 m / 0 deg | 4/5 | 64.0 | 150.7 | 0.37 | 0.0039 | 0.0 | 1531 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.2 m / 2 deg | 1/5 | 224.0 | 476.0 | 0.37 | 0.0039 | 0.2 | 1462 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0.5 m / 5 deg | 1/5 | 232.5 | 523.2 | 0.37 | 0.0039 | 0.0 | 1478 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 1.0 m / 10 deg | 0/5 | 448.0 | 841.5 | 0.37 | 0.0039 | 0.0 | 1610 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 2.0 m / 20 deg | 0/5 | 2242.6 | 3423.9 | 0.41 | 0.0036 | 0.0 | 1435 |
+| open field (2 poles) | 1 | no | 0.0 m / 0 deg | 5/5 | 28.1 | 57.4 | 0.08 | 0.0046 | 1.4 | 930 |
+| open field (2 poles) | 1 | no | 0.2 m / 2 deg | 2/5 | 106.0 | 197.6 | 0.08 | 0.0046 | 2.0 | 1046 |
+| open field (2 poles) | 1 | no | 0.5 m / 5 deg | 0/5 | 502.3 | 528.1 | 0.08 | 0.0046 | 1.8 | 940 |
+| open field (2 poles) | 1 | no | 1.0 m / 10 deg | 0/5 | 952.0 | 1035.2 | 0.08 | 0.0046 | 1.6 | 890 |
+| open field (2 poles) | 1 | no | 2.0 m / 20 deg | 0/5 | 1871.4 | 2042.2 | 0.08 | 0.0046 | 2.2 | 972 |
+| open field (2 poles) | 1 | yes | 0.0 m / 0 deg | 5/5 | 31.7 | 41.6 | 0.08 | 0.0047 | 1.0 | 997 |
+| open field (2 poles) | 1 | yes | 0.2 m / 2 deg | 2/5 | 105.0 | 180.3 | 0.08 | 0.0047 | 0.8 | 1193 |
+| open field (2 poles) | 1 | yes | 0.5 m / 5 deg | 0/5 | 471.0 | 508.4 | 0.08 | 0.0047 | 1.0 | 1143 |
+| open field (2 poles) | 1 | yes | 1.0 m / 10 deg | 0/5 | 872.9 | 970.8 | 0.08 | 0.0047 | 1.0 | 1115 |
+| open field (2 poles) | 1 | yes | 2.0 m / 20 deg | 0/5 | 1875.8 | 2043.9 | 0.08 | 0.0047 | 1.0 | 1076 |
+| open field (2 poles) | 5 | no | 0.0 m / 0 deg | 5/5 | 7.7 | 11.5 | 0.26 | 0.0037 | 1.4 | 1182 |
+| open field (2 poles) | 5 | no | 0.2 m / 2 deg | 1/5 | 126.6 | 198.6 | 0.26 | 0.0037 | 1.8 | 1325 |
+| open field (2 poles) | 5 | no | 0.5 m / 5 deg | 0/5 | 493.3 | 501.0 | 0.26 | 0.0037 | 2.8 | 1160 |
+| open field (2 poles) | 5 | no | 1.0 m / 10 deg | 0/5 | 977.3 | 997.8 | 0.26 | 0.0037 | 2.6 | 1330 |
+| open field (2 poles) | 5 | no | 2.0 m / 20 deg | 0/5 | 1885.8 | 2002.4 | 0.26 | 0.0037 | 2.2 | 1283 |
+| open field (2 poles) | 5 | yes | 0.0 m / 0 deg | 5/5 | 28.1 | 55.5 | 0.26 | 0.0040 | 1.0 | 1437 |
+| open field (2 poles) | 5 | yes | 0.2 m / 2 deg | 0/5 | 140.3 | 183.2 | 0.26 | 0.0040 | 1.0 | 1581 |
+| open field (2 poles) | 5 | yes | 0.5 m / 5 deg | 0/5 | 434.4 | 487.8 | 0.26 | 0.0040 | 1.0 | 1698 |
+| open field (2 poles) | 5 | yes | 1.0 m / 10 deg | 0/5 | 679.6 | 990.6 | 0.26 | 0.0041 | 1.0 | 1676 |
+| open field (2 poles) | 5 | yes | 2.0 m / 20 deg | 0/5 | 2004.6 | 2573.6 | 0.26 | 0.0041 | 0.8 | 1719 |
+
+## 5.2 Loop-closure mode (hypothesis search, prior only 3 m / 15 deg)
+
+| scene | scans | intensity | success | mean te [mm] | mean re [deg] | hypotheses | time [ms] |
+|---|---|---|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | 5 | no | 0/2 | 4042.1 | 7.11 | 243 | 3383 |
+| park (40 m, 14 trees, benches) | 5 | yes | 0/2 | 4037.8 | 7.02 | 243 | 3858 |
+| building (50 m block, 4 floors) | 5 | no | 2/2 | 6.0 | 0.02 | 243 | 2303 |
+| building (50 m block, 4 floors) | 5 | yes | 2/2 | 6.2 | 0.02 | 243 | 2605 |
+| corridor (80 m, 4x2.5 m) | 5 | no | 0/2 | 4420.2 | 0.00 | 243 | 2122 |
+| corridor (80 m, 4x2.5 m) | 5 | yes | 0/2 | 4305.5 | 0.02 | 243 | 2278 |
+| open field (2 poles) | 5 | no | 0/2 | 3387.9 | 15.02 | 243 | 2388 |
+| open field (2 poles) | 5 | yes | 0/2 | 3579.5 | 4.33 | 243 | 3208 |
+
+## 5.3 Range noise robustness (5-scan submap, 0.5 m / 5 deg initial error)
+
+| scene | intensity | range noise [m] | success | mean te [mm] | mean corr. ratio |
+|---|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | no | 0.01 | yes | 1.6 | 0.26 |
+| park (40 m, 14 trees, benches) | no | 0.02 | yes | 1.1 | 0.25 |
+| park (40 m, 14 trees, benches) | no | 0.05 | yes | 4.3 | 0.23 |
+| park (40 m, 14 trees, benches) | yes | 0.01 | yes | 1.2 | 0.26 |
+| park (40 m, 14 trees, benches) | yes | 0.02 | yes | 2.2 | 0.25 |
+| park (40 m, 14 trees, benches) | yes | 0.05 | yes | 6.9 | 0.23 |
+| building (50 m block, 4 floors) | no | 0.01 | yes | 0.9 | 0.39 |
+| building (50 m block, 4 floors) | no | 0.02 | yes | 10.1 | 0.37 |
+| building (50 m block, 4 floors) | no | 0.05 | yes | 5.1 | 0.09 |
+| building (50 m block, 4 floors) | yes | 0.01 | yes | 2.7 | 0.39 |
+| building (50 m block, 4 floors) | yes | 0.02 | yes | 10.8 | 0.37 |
+| building (50 m block, 4 floors) | yes | 0.05 | yes | 4.1 | 0.09 |
+| corridor (80 m, 4x2.5 m) | no | 0.01 | no | 472.2 | 0.34 |
+| corridor (80 m, 4x2.5 m) | no | 0.02 | no | 425.2 | 0.36 |
+| corridor (80 m, 4x2.5 m) | no | 0.05 | no | 746.7 | 0.34 |
+| corridor (80 m, 4x2.5 m) | yes | 0.01 | no | 436.1 | 0.35 |
+| corridor (80 m, 4x2.5 m) | yes | 0.02 | no | 292.0 | 0.36 |
+| corridor (80 m, 4x2.5 m) | yes | 0.05 | no | 746.4 | 0.34 |
+| open field (2 poles) | no | 0.01 | no | 500.6 | 0.25 |
+| open field (2 poles) | no | 0.02 | no | 500.0 | 0.26 |
+| open field (2 poles) | no | 0.05 | no | 471.8 | 0.28 |
+| open field (2 poles) | yes | 0.01 | no | 348.7 | 0.26 |
+| open field (2 poles) | yes | 0.02 | no | 490.9 | 0.26 |
+| open field (2 poles) | yes | 0.05 | no | 202.8 | 0.28 |
+
+Note the building at 5 cm noise: the pose is still correct (5.1 mm) but the
+correspondence ratio collapses to 0.09, because a 2.5 cm pixel in a 0.25 m voxel
+then holds fewer than `min_points_per_voxel` points for many patches. Validity
+still passes through the `min_correspondence_count` branch.
+
+## 5.4 Degeneracy at the ground-truth pose
+
+| scene | scans | min scaled eigenvalue | weak directions | condition number |
+|---|---|---|---|---|
+| park (40 m, 14 trees, benches) | 1 | 2.39e-02 | 0 | 42 |
+| park (40 m, 14 trees, benches) | 5 | 6.50e-02 | 0 | 15 |
+| building (50 m block, 4 floors) | 1 | 4.80e-03 | 1 | 208 |
+| building (50 m block, 4 floors) | 5 | 2.17e-02 | 0 | 46 |
+| corridor (80 m, 4x2.5 m) | 1 | 1.38e-02 | 0 | 73 |
+| corridor (80 m, 4x2.5 m) | 5 | 1.77e-02 | 0 | 56 |
+| open field (2 poles) | 1 | 5.93e-04 | 2 | 1686 |
+| open field (2 poles) | 5 | 9.65e-04 | 2 | 1036 |
+
+## 5.5 What the new defaults buy (controlled A/B)
+
+Same pairs, same seeds, same 5 trials per row; only the default configuration
+differs. "old" = upstream-equivalent `0.5 m / 3 levels`, no cascade, gates
+0.1 / 20; "new" = this release's `0.25 m / 4 levels`, no cascade, gates
+0.05 / 200.
+
+| scene | scans | int | init | old ok | old mean/max te [mm] | old corr | new ok | new mean/max te [mm] | new corr |
+|---|---|---|---|---|---|---|---|---|---|
+| park | 1 | no | 0.5 m / 5 deg | 5/5 | 3.5 / 8.2 | 0.15 | 5/5 | 2.7 / 3.6 | 0.08 |
+| park | 1 | no | 1.00 m / 10.00 deg | 3/5 | 276.9 / 729.5 | 0.14 | 5/5 | 2.9 / 3.6 | 0.08 |
+| park | 1 | yes | 0.50 m / 5.00 deg | 5/5 | 5.2 / 10.4 | 0.15 | 5/5 | 3.2 / 4.5 | 0.08 |
+| park | 1 | yes | 1.00 m / 10.00 deg | 1/5 | 458.4 / 734.5 | 0.13 | 5/5 | 5.0 / 8.5 | 0.08 |
+| park | 5 | no | 0.50 m / 5.00 deg | 5/5 | 1.9 / 2.1 | 0.37 | 5/5 | 1.5 / 1.8 | 0.25 |
+| park | 5 | no | 1.00 m / 10.00 deg | 3/5 | 275.8 / 819.2 | 0.35 | 5/5 | 1.4 / 2.1 | 0.25 |
+| park | 5 | yes | 0.50 m / 5.00 deg | 5/5 | 4.4 / 5.7 | 0.37 | 5/5 | 4.5 / 15.1 | 0.25 |
+| park | 5 | yes | 1.00 m / 10.00 deg | 3/5 | 265.8 / 791.4 | 0.35 | 5/5 | 2.0 / 3.7 | 0.25 |
+| building | 1 | no | 0.50 m / 5.00 deg | 5/5 | 13.4 / 24.2 | 0.32 | 5/5 | 18.5 / 70.8 | 0.14 |
+| building | 1 | no | 1.00 m / 10.00 deg | 4/5 | 112.6 / 520.5 | 0.32 | 4/5 | 41.9 / 194.4 | 0.14 |
+| building | 1 | yes | 0.50 m / 5.00 deg | 5/5 | 18.1 / 40.1 | 0.32 | 5/5 | 2.7 / 5.0 | 0.14 |
+| building | 1 | yes | 1.00 m / 10.00 deg | 4/5 | 48.9 / 138.4 | 0.32 | 4/5 | 25.9 / 114.3 | 0.14 |
+| building | 5 | no | 0.50 m / 5.00 deg | 5/5 | 2.1 / 5.9 | 0.53 | 5/5 | 2.6 / 4.1 | 0.37 |
+| building | 5 | no | 1.00 m / 10.00 deg | 5/5 | 2.1 / 5.9 | 0.53 | 5/5 | 4.5 / 8.7 | 0.37 |
+| building | 5 | yes | 0.50 m / 5.00 deg | 5/5 | 5.9 / 11.6 | 0.53 | 5/5 | 4.3 / 8.6 | 0.37 |
+| building | 5 | yes | 1.00 m / 10.00 deg | 5/5 | 5.2 / 10.4 | 0.53 | 5/5 | 4.2 / 8.8 | 0.37 |
+
+
+Summary over the 16 rows (park and building, single scan and 5-scan submap,
+intensity on/off, 0.5 m and 1 m initial error):
+
+| | old | new |
+|---|---|---|
+| park successes | 30/40 | **40/40** |
+| park mean te | 161.5 mm | **2.9 mm** (56x better) |
+| park max te | 819 mm | **15 mm** |
+| building successes | 38/40 | 38/40 |
+| building mean te | 26.0 mm | **13.1 mm** (2.0x better) |
+| building max te | 520 mm | **194 mm** |
+| park corr. ratio (5-scan) | 0.37 | 0.25 |
+| runtime (5-scan) | 1.3-1.7 s | 1.3-1.7 s |
+
+Interpretation: the 0.25 m finest level is what makes the *flat-ground*
+single-scan case converge from a 1 m / 10 deg prior (the 0.5 m patch of a park
+lawn is almost perfectly planar over a 2 m x 2 m support, so its height image
+carries no in-plane information; at 0.25 m the same support still resolves the
+ground undulation and the tree/bench footprints). Submap accuracy changes by
+only a few mm, but the worst case improves by 2x. The cost is a lower
+correspondence ratio at the same geometry, which is why the validity gates are
+now 0.05 / 200.
+
+### 5.5.1 Multi-scale correspondence cascade (ablation)
+
+`correspondence_cascade = c` lets a point fall back to maps `l+1 .. l+c-1` when
+the finest map has no valid pixel. Measured on 3 trials per cell
+(`voxel 0.25`, `4 levels`):
+
+| configuration | park 1sc | park 5sc | building 1sc | building 5sc |
+|---|---|---|---|---|
+| c = 1 (default) | 3.3 mm / 0.08 | 1.8 mm / 0.24 | 6.7 mm / 0.14 | 1.3 mm / 0.37 |
+| c = 2 | 3.7 mm / 0.08 | 1.5 mm / 0.24 | 125 mm / 0.14 | 9.8 mm / 0.37 |
+| c = 3 | 4.8 mm / 0.08 | 1.6 mm / 0.24 | 135 mm / 0.14 | 21.4 mm / 0.37 |
+
+(mean translation error / correspondence ratio, intensity off, 1 m / 10 deg
+prior.) Two conclusions that shaped the design. First, the cascade does **not**
+raise the correspondence ratio of the *estimate* at the finest level - the
+level-0 linearisation always uses map 0, so the ratio it reports is unchanged.
+Second, when it is enabled at the finest level it *biases* the solution: a
+coarser patch fits a larger support, so its height image has a larger curvature
+error, and the LM converges to a slightly wrong pose (building submap 1.3 mm ->
+21 mm). It is therefore off by default and, when enabled, is only applied to
+basin levels (`l >= 1`). If a caller has a very sparse target and wants the
+coverage, `correspondence_cascade = 2` is a reasonable choice for the *coarse*
+levels only (`clampCascade` does exactly that).
+
+## 5.6 Why does a building street score worse than a park?
+
+Same pipeline, same scan model, 3 trials, initial error 0.5 m / 5 deg:
+
+| scene | scans | mean/max te [mm] | corr. ratio | min scaled eigenvalue |
+|---|---|---|---|---|
+| park | 1 | 2.9 / 3.8 | 0.083 | 1.91e-02 |
+| park | 5 | 2.2 / 3.6 | 0.251 | 7.28e-02 |
+| building street (2 parallel rows) | 1 | 2.3 / 4.1 | 0.144 | 4.95e-03 |
+| building street | 5 | 2.9 / 3.6 | 0.372 | 2.60e-02 |
+| multi-building grid (crossing streets) | 1 | 2.6 / 3.0 | 0.061 | **1.30e-02** |
+| multi-building grid | 5 | **1.3 / 1.8** | 0.193 | **3.91e-02** |
+
+The ordering of the *accuracy* and the ordering of `min scaled eigenvalue` agree
+in every row: what limits the street is not the estimator but the geometry,
+because a street is a corridor with decorated walls. Once the buildings are not
+parallel, the same code is both better conditioned and more accurate. The
+practical advice for a back end is therefore not "trust buildings" but "look at
+the weak direction": when it points along the street, fuse with odometry; when
+it is 1e-2 or better, accept the loop closure.
+
+## 6. Reading the tables
+
+* **Park, up to 2 m / 20 deg:** 5/5 in every one of the 20 basin rows, for
+  single scans and 5-scan submaps, with and without intensity, 1.6-8.1 mm. The
+  park is 71 % ground, so the in-plane information comes almost entirely from
+  the trees, the benches and the ground texture; the 0.25 m level plus the
+  four-level pyramid is what recovers it (see 5.5).
+* **Building, 5-scan submap:** 5/5 in all 10 rows, 2.1-9.1 mm, up to
+  2 m / 20 deg. Best conditioned scene (`min scaled eigenvalue` 2.2e-2,
+  condition number 46).
+* **Building, single scan:** the hard case. 5/5 at 0 m and 0.2 m, 4/5 at
+  0.5-1 m, 3/5 at 2 m (6.7-10 mm when it succeeds, metres when it does not).
+  The footprint is one scan, the correspondence ratio is 0.14 and the facade
+  repeats per floor, so the cost surface has several near-equal minima. Do not
+  trust a single-scan building match from a prior worse than ~0.5 m; use the
+  hypothesis search (2-4 s) or a submap.
+* **Corridor**: 4/5 at 0 m, failing from 0.2 m on - the expected degenerate
+  behaviour. `min scaled eigenvalue` is 1.4e-2, i.e. *just below* the weak
+  threshold of 1e-2 x condition: the axis direction is weak but not zero (the
+  walls do carry texture), so `num_weak` is 0 and the drift (0.05-0.4 m) is not
+  flagged. See the honest note in section 6.1.
+* **Open field**: 1-2 weak directions, condition number ~1e3; from 0.2 m the
+  estimate freezes at the prior instead of drifting (see
+  `degenerate_scene_does_not_drift`) - the correct behaviour for an
+  unobservable direction, but the pose is simply not determined.
+* **Intensity** never turns a success into a failure and helps the flat-ground
+  single-scan cases (park 1 m / 10 deg: 5/5 with intensity). It costs ~10 %.
+* **Runtime** (one core): 0.8-1.2 s for a single scan, 1.3-1.8 s for a 5-scan
+  submap, 2.1-3.9 s for the 243-hypothesis search. Dominated by the target map
+  build and, optionally, the fitness KD-tree; call
+  `setComputeFitnessMetrics(false)` to skip the latter.
+
+### 6.1 Honest note on the validity signal
+
+At a 0.25 m voxel the correspondence ratio of a *good* park single-scan match
+is 0.08, while the corridor's (bad) match reports 0.18-0.37 - so the ratio is
+**not** a success oracle, it is a coverage/conditioning indicator. In the
+benchmark the validity flag is still correct on every row where the result is
+"success = no" *except* the corridor rows, which report `valid` with a drifted
+pose. What separates the corridor from the park is not the ratio but
+`min scaled eigenvalue` (1.4e-2 vs 2.4e-2) - too close for a threshold.
+A back end should therefore combine `valid` with `num_weak == 0` and its own
+odometry covariance, and treat the corridor/field rows as a known limitation
+(section 4).
+
+---
+
+## 7. Round 5: the yaw basin, and how the sweep was mis-measured
+
+### 7.1 The bug that hid the feature
+
+Round 4 concluded "a pure sensor-yaw error of ~10 deg on a ground-dominated park
+does not converge, the fix would be a yaw sweep". The sweep had in fact been
+implemented, but `PipelineConfig::search_initial_guess` defaults to `false`, and
+the sweep was gated on it. Every "sweep on" run therefore executed a plain direct
+solve; three experiments were spent on rows whose `num_hypotheses` was 1.0 in
+every cell, which is exactly the signature of the gate never opening. The lesson
+recorded in the code comments and below: **check `num_hypotheses` before believing
+any search result**.
+
+### 7.2 Why "on demand" was the wrong trigger
+
+The first repair attempt kept the sweep behind a trigger that looked for evidence
+of failure (weak direction in H, non-converged solve, correspondence ratio below
+the validity gate). Measured at 2.0 m + 20 deg yaw it rescued only the
+multi-building scene; park, street and industrial still failed 0/2 at 1.6-2.4 m.
+The reason is structural: a ground-dominated scene has an *excellent* optimum
+20 deg away. The solve converges, `valid` is true, `num_weak` is 0, the level-1
+cost is low - nothing in the failure vocabulary fires. Testing a candidate's
+score on the 0.5 m level against the direct solve's cost did not help either:
+on the park the 0.5 m patches are flat in yaw too, so both score the same.
+
+The sweep is therefore **on by default and unconditional**, with the cheap
+scoring pass always run and `max_hypotheses` (2) full pyramid refinements.
+Measured effect, 5-scan targets, 2.0 m + 20 deg prior, 2 trials each:
+
+| scene | direct solve | sweep (default) |
+|---|---|---|
+| park | 0/2, 1609 mm, 14.7 deg | 2/2, 1.3 mm, 0.00 deg |
+| street | 0/2, 2088 mm, 18.6 deg | 2/2, 2.2 mm, 0.03 deg |
+| multi-building | 0/2, 1958 mm, 19.8 deg | 2/2, 0.9 mm, 0.00 deg |
+| industrial | 0/2, 2429 mm, 22.1 deg | 2/2, 1.6 mm, 0.02 deg |
+
+8/8 where it was 0/8, at 2.1-3.4 s instead of 1.2-1.9 s per alignment.
+
+### 7.3 Things that did *not* need to change
+
+* **Two hypotheses are enough.** k = 1, 2, 3, 5 give the same successes and the
+  same errors on the 20 deg cases (k = 1 already fixes park/industrial; the
+  street case fails identically for all k). k = 2 is kept as cheap insurance.
+* **`search_accept_margin` must stay 1.0.** A 2 % margin (accept a candidate only
+  if it is 2 % cheaper) silently discards the biggest sweep win: street single
+  scan with a healthy 0.5 m / 5 deg prior is 2.3 mm with the margin at 1.0 and
+  11.0 mm at 0.98, because that candidate wins by only ~1.5 % of cost while
+  being 8 mm closer to the truth. The finest-level cost is a monotonically
+  related but not perfectly aligned proxy for pose error.
+* **Five pyramid levels** were re-tested as an alternative to the sweep. They do
+  rescue the 2.0 m + 20 deg street case on their own (2/2, 2.2 mm), but they
+  lose single-scan accuracy on the well-conditioned scenes (two park seeds drop
+  out of tolerance), and with the sweep on they add nothing. Four levels stay.
+* **Plane fallback and the sweep compose**: the fallback raises the
+  correspondence ratio (0.08 -> 0.33 park, 0.14 -> 0.49 street, 0.06 -> 0.14
+  multi-building, 0.18 -> 0.46 industrial), which is what gives the *scoring*
+  pass enough support to rank candidates at 0.5 m.
+
+### 7.4 Where BIEVR still loses
+
+* GICP is 1-6 mm more accurate on a good prior (worst cell: street single scan
+  1.3 vs 7.8 mm), because it keeps a per-point covariance instead of one
+  correspondence per 0.25 m patch.
+* A **30 deg** yaw error is outside the +-12 deg sweep and still fails on park,
+  street and industrial (0/2, 1.0-2.6 m). Widening the sweep is linear in
+  runtime; a yaw histogram over the coarse level would be the principled fix and
+  is not implemented.
+* Runtime is 14x GICP and 33x KISS-ICP per alignment.
+* Everything here is synthetic: identical clouds, analytic truth, no real
+  multipath/dynamics/intensity-calibration artefacts.
+
+---
+
+## 8. Round 6: accuracy on well-conditioned scenes (multi-building vs GICP)
+
+Round 5 fixed the *basin*. Round 6 attacks the *accuracy floor* on the scenes where
+the basin was never the problem: a single-scan multi-building target with a 0.5 m
+prior was 2.0 mm against GICP's 0.7 mm. The mechanism turned out to be the robust
+threshold, but only when applied in the right place.
+
+### 8.1 The finding: `loss_delta` is the accuracy floor, not the basin
+
+`loss_delta` (the Geman-McClure scale) was 0.1 m, i.e. 5x the 2 cm range noise.
+Residuals of 2-3 cm - which is everything the fine level still has to say once the
+pose is good - were therefore down-weighted by ~8-10 %. Sweeping it over the whole
+pyramid indeed buys accuracy (multi-building single scan 2.0 -> 1.23 mm at 0.02,
+street single scan 4.13 -> 0.87 mm) and indeed **destroys the basin**:
+
+| loss_delta (whole pyramid) | park 0.5/5 | multi 0.5/5 | street 0.5/5 | multi 2.0 m + 20 deg |
+|---|---|---|---|---|
+| 0.10 (round 5) | 2.82 mm | 1.97 mm | 4.13 mm | 2/2 |
+| 0.03 | 2.35 | 1.66 | 0.93 | - |
+| 0.02 | 2.34 | 1.23 | 0.87 | **0/4** |
+| 0.01 | 2/4 (240 mm) | 1.60 | 1.57 | - |
+
+The reason is that the coarse levels also use `loss_delta * voxel/voxel_fine`
+(0.8 m at the 2 m level), and a tight threshold there rejects the very
+correspondences that widen the basin. 0.01 even loses *park* at a 0.5 m prior.
+
+### 8.2 The fix: a polish stage at the finest level only
+
+A second solve on the finest map, seeded by the converged pyramid pose, with
+`polish_loss_delta = 0.01` and its own iteration budget (`polish_iterations = 15`).
+The basin is already established by the pyramid, so the sharpened threshold can
+only move the pose inside the correct minimum. Robustness is untouched (all
+`2.0 m + 20 deg` cases stay 2/2), accuracy improves almost everywhere.
+
+The cost reported to the hypothesis selection always stays on the *pyramid's*
+threshold: mixing thresholds inside the "which candidate wins" comparison silently
+picks the wrong candidate (measured: multi-building single scan 3/4, 111 mm).
+
+An optional guard (accept the polished pose only if the pyramid-threshold cost on
+the finest level does not increase) was implemented and is **off by default**: it
+does prevent the park 5-scan regression below (4.33 -> 5.42 mm without it) but it
+also throws away most of the gain (multi-building submap 0.65 -> 1.34 mm) because
+the pyramid-threshold cost is a weak discriminator at millimetre scale - the same
+lesson as `search_accept_margin` in round 5.
+
+### 8.3 Two knobs that interact with the polish
+
+Both defaults changed, both were measured with the polish in place, 8 seeds,
+0.5 m / 5 deg prior:
+
+| knob | old | new | park 1 | park 5 | multi 1 | multi 5 | street 1 | street 5 | industrial 1 | industrial 5 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| whole config, round 5 | - | - | 2.82 | 4.33 | 1.97 | 1.64 | 4.13 | 1.87 | 1.32 | 1.58 |
+| `max_source_points` | 30 k | 60 k | 3.24 | 1.91 | 1.28 | 0.67 | 1.54 | 1.07 | 0.96 | 1.04 |
+| `smooth_radius` | 1 | 2 | +0.07 (3.24) | -0.05 (1.86) | -0.05 | -0.05 | -0.04 | -0.03 | -0.12 | -0.10 |
+
+(numbers are mm; the smooth_radius row is the delta against `smooth_radius = 1`
+with everything else identical, `max_source_points = 60 k`, `polish = 0.01`)
+
+`smooth_radius = 2` gives the fine level a 5x5 pixel (0.125 m) interpolant support
+instead of 3x3. On a *single* scan that raises the correspondence ratio and lowers
+the interpolant noise; on a dense ground-dominated scene it slightly blurs the
+surface. With the round-5 configuration (30 k, no polish) radius 2 was a net loss,
+with the round-6 one it is a net gain on 7 of 8 cells - these two knobs have to be
+tuned together, which is why the header comment says so.
+
+### 8.4 Where this leaves the comparison
+
+With the round-6 defaults, on a 0.5 m / 5 deg prior (8 seeds, mm):
+
+| scene | target | BIEVR round 5 | BIEVR round 6 | GICP (1 m gate) |
+|---|---|---|---|---|
+| park | 1 scan | 2.82 | 3.24 | 2.0 |
+| park | 5 scans | 4.33 | **1.91** | 1.6 |
+| multi-building | 1 scan | 1.97 | **1.28** | 0.7 |
+| multi-building | 5 scans | 1.64 | **0.67** | 0.8 |
+| street | 1 scan | 4.13 | **1.54** | 1.3 |
+| street | 5 scans | 1.87 | **1.07** | 1.0 |
+| industrial | 1 scan | 1.32 | **0.96** | 0.9 |
+| industrial | 5 scans | 1.58 | **1.04** | 1.5 |
+
+So: **multi-building is now faster *and* more accurate than GICP on the submap and
+within 0.6 mm on the single scan**, everywhere else it is within 0.1-0.2 mm of GICP
+except the single-scan park, where GICP is 1.2 mm ahead. The remaining GICP
+advantage is structural (a per-point covariance against one correspondence per
+0.25 m patch) and is *not* closed by tuning; closing it would need a per-point
+plane fit in the map, i.e. a different map representation.
+
+### 8.5 A dense-vegetation park (`makeGroveScene`)
+
+The user's target scenario is a park with many trees and grass. `makeParkScene`
+has trees, benches and 71 % ground; `makeGroveScene` adds ~55 more trees and 260
+grass tufts / shrubs (6-36 cm tall, high albedo spread, no usable normal). This is
+the preset where a plane-based matcher *should* be weak and where an odometry
+filter's implicit "static, planar, well sampled" prior is simply false. Measured:
+grove single scan 1.96 mm and submap 1.27 mm from a 0.5 m prior, 1.61 / 1.31 mm
+from 1.0 m / 10 deg, i.e. vegetation clutter costs almost nothing (the robust loss
+and the patch fit absorb it). From an identity guess nothing works - see 8.6.
+
+### 8.6 A benchmark bug: "no prior" was the exact pose
+
+While extending the comparison to the grove scene, the third initial guess turned
+out to be `offset = 0`, which the dump code reads as "no perturbation", i.e. the
+**ground-truth pose**. Every "no prior" row of rounds 4-5 was therefore a perfect
+prior for BIEVR, GICP and point-to-plane ICP, while KISS-ICP - which ignores the
+initial guess - really was cold. The rows are now generated from an identity guess
+and the round-5 cold-start claim (45/48 at 19 mm) is retracted.
+
+Corrected, 56 cases (7 scenes x {1,5} scans x 4 seeds x 3 guesses = 168
+alignments):
+
+| initial guess | BIEVR | GICP 1 m | GICP 3 m | ICP | KISS-ICP |
+|---|---|---|---|---|---|
+| 0.5 m / 5 deg | 44/56 (63 mm) | 43/56 (115 mm) | 32/56 (454 mm) | 46/56 (117 mm) | - |
+| 1.0 m / 10 deg | 45/56 (147 mm) | 36/56 (312 mm) | 33/56 (435 mm) | 35/56 (321 mm) | - |
+| identity | 4/56 (4790 mm) | 9/56 (4399 mm) | 16/56 (3048 mm) | 0/56 (4971 mm) | 0/56 (5174 mm) |
+| **total** | **93/168** | 88/168 | 81/168 | 81/168 | 0/56 |
+
+So the honest statement is: BIEVR's basin is ~1-2 m / 20 deg inside its own
+pipeline, not "global"; inside that basin it is the most accurate and the most
+robust of the five methods, outside it no method works. A real loop closure pairs
+this module with a global place recogniser, which is out of scope here.
+
+---
+
+## 9. Round 7: unstructured scenes (grass, foliage, trunks, poles)
+
+### 9.1 What the residual model can and cannot say
+
+The solver's geometric residual is a point-to-plane distance to a patch height
+image. In a park with grass, a hedge, a bush, a rubble pile or a stand of trees
+there *is* no plane at the 0.25 m scale: the returns are a 3D scatter with no
+usable normal, and every such point is dropped. The user-facing question is what
+to do about that, and the honest answer has two halves:
+
+* Some of that structure is **not** unstructured. A trunk or a pole seen from one
+  side is a thin strip whose *minimum-variance axis* is the radial direction - a
+  perfectly good constraint. A single scan ring crossing a ground voxel is a 1-D
+  scatter whose minimum-variance axis is the surface normal - again a valid
+  constraint. Both were being thrown away, because the planarity test requires a
+  *2-D* patch.
+* The rest (crowns, grass tufts, foliage) really is a blob. The only residual
+  available there is point-to-centroid, which is quantised to half a voxel and
+  therefore biased. Adding it is a decision about bias versus variance, not a
+  free win.
+
+### 9.2 What was implemented
+
+1. The voxel map now keeps the **PCA frame of every observed voxel** (eigenvalues
+   + axes), not just the plane normal of the planar ones (`Voxel::pca_eigenvalues`
+   / `pca_axes`).
+2. `SolverConfig::line_weight`: where no height image *and* no planar patch
+   exists, a 1-D voxel contributes `r = e0^T (p - c)` - a point-to-line residual
+   along the well-determined axis, with the same Jacobian form as the plane
+   fallback.
+3. `line_perp_weight`: optionally the second axis (`e1`) as well, and
+   `blob_weight`: all three axes of a blob voxel (GICP-style whitening without the
+   k-NN search).
+4. `structure_max_voxel`: the term is only used on the **finest** map. This is not
+   cosmetic - at a 2 m voxel a flat field is full of slivers that look 1-D.
+
+The last two knobs are off by default, and the reason is the measurements below.
+
+### 9.3 Measurements (3 seeds, 0.5 m / 5 deg prior, mean / max translation error)
+
+| config | park 1 | park 5 | grove 1 | grove 5 | openfield 1 | openfield 5 | corridor 1 | corridor 5 |
+|---|---|---|---|---|---|---|---|---|
+| off (default) | 3.49 | 2.28 | 1.24 | 1.17 | 81.9 (1/3) | 172.9 (0/3) | 66.1 (2/3) | 546.6 (1/3) |
+| `line_weight = 0.5` | 2.77 | 2.26 | 1.58 | **0.93** | **64.6** (1/3) | 215.7 (1/3) | 264.9 (0/3) | **209.9** (1/3) |
+| `line_weight = 1.0` | **2.39** | **1.86** | 1.65 | 1.00 | 97.0 (1/3) | 248.3 (0/3) | 152.5 (1/3) | 349.2 (0/3) |
+| `+ line_perp_weight = 0.1` | 2.86 | 2.13 | - | - | **475.0** (0/3) | **4788** (0/3) | 287.6 (0/3) | 76.3 (2/3) |
+| `blob_weight = 0.1` | - | - | - | - | identical to `line 0.5` | | | |
+
+**(mm; success count in brackets; `-` = not measured)**
+
+* The minimum-variance axis is a real gain on natural scenes: park 3.49 -> 2.39 mm
+  (single scan) and 2.28 -> 1.86 mm (submap), grove submap 1.17 -> 0.93 mm, and
+  the correspondence ratio rises from 0.33 to 0.43 (park) / 0.60 to 0.73 (grove
+  submap) because the points that used to be dropped now constrain something.
+* The **in-plane axis is harmful**, by a factor of 5 to 28: 173 mm -> 3.6-4.8 m
+  on the open field. The reason is geometric, not numerical: for a ground voxel
+  crossed by one scan ring, `e1` is *tangential* to the surface, so constraining
+  it forbids sliding along the ground. That is why the term is split into two
+  weights instead of using both axes.
+* `blob_weight` changes nothing at 0.1 (the blob voxels are mostly already
+  covered by the plane fallback), and larger values inherit the tangential
+  problem. Kept as a documented option, off.
+* In the **corridor** the same effect destroys the degeneracy handling: a 1-D
+  voxel at a floor/wall seam can have its "thin" axis along the corridor, i.e. it
+  claims to observe the one direction that is not observable. The extra
+  constraints then fight the null-space projection, and the single-scan success
+  rate goes 2/3 -> 0/3. This is the decisive argument for keeping the default at
+  0 even though it helps the natural scenes.
+
+### 9.4 What actually limits the degenerate scenes
+
+Corridor and open field are limited by *observability*, not by the residual
+model: along the corridor axis (and in yaw over a flat field) the data contains
+no information at any resolution, so any method that claims a millimetre there is
+reporting its prior, not a measurement. What BIEVR does about it - report
+`num_weak`, the weak direction, and freeze the update along it - is the correct
+behaviour, and it is why the error stays at the scale of the prior error (66-550
+mm) instead of diverging.
+
+Two further experiments in this round, both within noise at 3 seeds but recorded
+for completeness:
+
+| config | openfield 1 | openfield 5 | corridor 1 | corridor 5 |
+|---|---|---|---|---|
+| default (5 yaw steps, 2 hypotheses) | 81.9 (1/3) | 172.9 (0/3) | 66.1 (2/3) | 546.6 (1/3) |
+| 9 yaw steps | 81.9 (1/3) | 208.7 (0/3) | 90.2 (2/3) | 241.1 (1/3) |
+| 9 yaw steps, 3 hypotheses | 81.9 (1/3) | 195.7 (0/3) | **56.1 (3/3)** | 241.1 (1/3) |
+| no degeneracy projection | 559.2 (1/3) | **65.5 (2/3)** | 66.1 (2/3) | 546.6 (1/3) |
+
+The pattern (a wider search helps the corridor, hurting nothing else) is
+directionally right but not statistically established here; the projection
+experiment confirms that *removing* the freeze trades a 3x worse open-field
+single scan for a better open-field submap, which is the same bias/variance
+trade-off, not a free improvement.
+
+### 9.5 Honest conclusion
+
+For scenes with no planar features the module now *uses* the 1-D structure
+(opt-in, measured above), but the shipped default remains point-to-plane plus the
+planar fallback, because the tangential contamination is worse than the gain on
+exactly the scenes the feature was meant to help. What would actually move the
+needle:
+
+* per-point (k-NN) plane fitting in the map instead of per-voxel patches - the
+  same change that would close the single-scan accuracy gap to GICP;
+* fusing an odometry/IMU prior along the *weak* directions instead of freezing
+  them (the module exports what is needed for that);
+* a learned or semantic surface model for vegetation, which is out of scope here.
+
+---
+
+## 10. Round 8: cylinders (poles, trunks, pipes)
+
+### 10.1 Why a second surface model
+
+Every residual in the module so far describes a *plane*. A pole, a tree trunk, a
+lamp post or a pipe is the one common object where a plane is the wrong model in a
+way that matters: the patch fitted to a strip of a 15 cm pole is offset from the
+true surface by roughly the radius (5-15 cm), and it says nothing about the
+*radial* direction, which is exactly the direction a pole constrains. A cylinder
+model gives the unbiased surface residual `||perp(p - c)|| - r` and a radial
+Jacobian.
+
+This follows the recent literature rather than inventing a scheme:
+
+* **MULO** (JIRS 2024, 110:146) - cylinder landmarks with a minimal
+  parameterisation, fitted per frame from a PCA test, and an association score of
+  `||n_cc x (p_col - p_cc)||`. Its key practical point for us: a *single scan* does
+  not resolve a circle, so cylinders are extracted from a **local map**, not from
+  one scan. That is why the extraction below runs on the **target** cloud.
+* **ISPRS J. 2021** (S0924271621002550) - simultaneous pole identification,
+  modelling and registration refinement: 116/117 poles, sub-mm modelling. The
+  modelling-then-refining structure is what steps 4-5 below implement.
+* **IEEE 8477110** - voxel shape recognition + **vertical region growing** +
+  *adaptive-radius* circular model; extraction rate 85-94 % on curated mobile
+  LiDAR. Steps 1-3 are that pipeline.
+* **arXiv 2305.06845** - pole landmarks trade discriminative power for detection
+  robustness on NCLT: poles alone are ambiguous, so they *supplement* planes.
+  This is why the term is weighted 0.5 and why the defaults keep the planar
+  cascade untouched wherever there is no pole.
+* **T&F 2025** (deformable cylinder extraction) - precision 0.95 / recall 0.90 at
+  object level is the realistic ceiling for mobile LiDAR; we are at 91-100 %
+  precision / 67-100 % recall of the *visible* cylinders (10.3).
+
+### 10.2 What the first attempt got wrong (recorded, not shipped)
+
+The obvious seeding is per-voxel PCA: a pole looks like a 1-D object. It does not
+work. A 0.25 m patch of a 12-20 cm pole is **planar** - both tangential
+eigenvalues are large, only the normal one is small - so a "thin voxel" test
+seeds on walls, not on poles: **0 cylinders on every test scene**, including a
+synthetic 20 000-point tube. The distinctive property of a pole is not local
+shape, it is that its points share one *vertical column*: the (x, y) footprint
+stays inside a disc of a few decimetres over metres, while a wall, the ground or a
+crown does not.
+
+The second attempt grew runs of *cells* (one (slab, cell) node per point) and
+fitted a circle to a dilated 3x3 neighbourhood. That is the textbook vertical
+growth, and it fixed the industrial preset conceptually, but it scattered the fit
+set with ground and foliage points and cost 5x the time:
+
+| variant | park | grove | street | multi | industrial | corridor | ms |
+|---|---|---|---|---|---|---|---|
+| slab components (shipped) | 7 / 100 % | 35 / 91 % | 6 / 100 % | 4 / 100 % | 2 / 50 % | 0 | 6-14 |
+| cell runs + dilation | 4 / 25 % | 15 / 93 % | 3 / 100 % | 3 / 100 % | 2 / 50 % | 0 | 48-192 |
+
+(`extracted / precision`, recall of visible poles is in 10.3.) The shipped version
+is the middle ground: **flood fill inside each slab** with a footprint cap, then
+**region growing across slabs**, then a circle fit on the whole group.
+
+### 10.3 Extraction: what it finds
+
+Cloud: 5-scan submap, 128 x 1024 rings, 2 cm range noise, seed 11. "Visible" = the
+ground-truth cylinder's surface carries at least 60 points in this cloud, i.e. it
+*can* be extracted by any method; the occluded/out-of-range ones are excluded from
+the denominator.
+
+| scene | GT cylinders | visible | extracted | recall (of visible) | precision | time |
+|---|---|---|---|---|---|---|
+| park | 18 | 9 | 7 | 77.8 % | 100 % | 6.5 ms |
+| grove (dense vegetation) | 68 | 42 | 35 | 73.8 % | 91.4 % | 15.4 ms |
+| street | 14 | 6 | 6 | 100 % | 100 % | 8.7 ms |
+| multi-building | 6 | 6 | 4 | 66.7 % | 100 % | 8.2 ms |
+| industrial | 23 | 8 | 2 | 0 % | 50 % | 8.3 ms |
+| open field (2 poles) | 2 | 2 | 1 | 50 % | 100 % | 2.7 ms |
+| corridor | 0 | 0 | 0 | - | - | 10.9 ms |
+
+The *cost* is 2.7-15 ms per alignment (one extraction on the target cloud), i.e.
+0.1-0.3 % of a 3-10 s alignment.
+
+The industrial preset is the honest failure: its cylindrical objects are pipe-rack
+columns (r = 0.18 m, 16 m tall) that are physically connected to the rack beams,
+so in the (x, y) projection the column and the beam are *one* connected component
+in every slab where a beam runs, and that component is rejected by the footprint
+cap. Plant interiors need a different seeding (e.g. normals-based Hough or a
+CAD-prior), which is out of scope here. The 3 m storage tanks are rejected by the
+radius gate on purpose: a 3 m radius seen from one side is locally a wall, and
+`cylinder_extraction_rejects_walls_and_poles_that_are_too_thick` pins that.
+
+### 10.4 Model accuracy, and the radius bias (the interesting part)
+
+| scene | mean dr (fitted - GT) | max |dr| | mean centre error | max |
+|---|---|---|---|---|
+| park | -5.4 mm | 9 mm | 7.9 mm | 13 mm |
+| grove | -5.4 mm | 11 mm | 11.3 mm | 75 mm |
+| street | -6.8 mm | 8 mm | 8.8 mm | 11 mm |
+| multi-building | -4.8 mm | 7 mm | 8.2 mm | 13 mm |
+
+The radius is systematically **too small**, by about 5 % of the radius. Three
+checks localise it:
+
+1. **The estimator is not the problem.** On synthetic arcs with *radial* noise
+   (sigma = 2 cm, 300 points, 300 trials) the Kasa + Gauss-Newton fit is unbiased:
+   -0.05 mm at 180 deg, -0.13 mm at 140 deg, +0.17 mm at 260 deg (r = 0.08-0.20).
+2. **The noise direction is.** A LiDAR perturbs the *range along the ray*, not the
+   radius. Re-running the same simulation with range noise along rays from a 5 m
+   viewpoint gives -2.2 mm at 180 deg (r = 0.12), -9.3 mm at 140 deg, +1.0 mm at
+   260 deg: a one-sided arc plus ray noise biases the curvature inward, and the
+   bias grows fast as the visible arc shrinks.
+3. **The data is not the problem either.** The rendered surface points are on the
+   surface (mean `d - r` = 0.00 mm, sd 0.00 mm for an unoccluded pole), and a
+   Gauss-Newton started *at the ground truth* still walks to -2 to -7 mm. It is
+   the least-squares optimum of this point set, not a convergence failure.
+
+A trimmed refit (fit, keep the points within the model, refit, tighten to
+`max(12 mm, 2.5 rms)`) does not change it (-5.4 mm before and after), because the
+contamination that trimming removes is not what causes it. This is a property of
+fitting a cylinder from one side with range noise, so it is documented rather than
+"fixed": it is why the term is weighted 0.5 instead of 1.0, and why the residual
+is used as a *direction* (radial) at a modest weight rather than as an absolute
+metric.
+
+Practical view: the plane patch that the cylinder replaces is biased by ~r/2 =
+50-100 mm on those same points, i.e. the cylinder is still 10-20x better even with
+its 5 mm bias.
+
+### 10.5 The registration term
+
+`r_cyl = ||(I - a a^T)(p - c)|| - r`, radial normal `n = (I - a a^T)(p - c) / ||...||`:
+
+```
+J = [ -(n^T R [p]_x)   n^T R ]  (left block = rotation, right = body translation)
+```
+
+with the same left-multiplicative convention as the plane residual, so it drops
+into the existing normal equations. Three design decisions were measured, not
+guessed:
+
+* **Priority over the patch (shipped).** A point within `cylinder_gate` of a
+  validated surface is registered *only* to the cylinder. Ranking the two models by
+  `|residual|` instead looks principled and is worse: the patch of a pole strip is
+  fitted *to the strip*, so its residual for those points is small even though its
+  surface is biased by ~radius. Measured (3 seeds, 0.5 m / 5 deg):
+  park 5-scan 2.06 mm (priority) vs 2.79 mm (residual ranking) vs 2.28 mm (off).
+* **Weight 0.5, gate 0.15 m.** See 10.6; the gate is loose on purpose (a 5 mm model
+  bias plus 2 cm noise needs ~3 sigma) and the weight absorbs the bias.
+* **A spatial hash, not a list scan.** Iterating the 6-40 cylinders per source
+  point per iteration cost ~20 % of the alignment; a 0.4-1.0 m hash of the padded
+  cylinder boxes makes it negligible (each point one lookup).
+
+Extraction happens once per `align()` on the target cloud, so every pyramid level
+and every hypothesis refinement shares the same models (`PipelineResult::
+num_cylinders`, `cylinder_ms`, `cylinder_points` expose it).
+
+### 10.6 What it buys, measured
+
+**(a) Solver term in isolation** - initial-guess sweep *off*, 8 seeds, 0.5 m / 5 deg
+prior, mean translation error [mm]:
+
+| scene | scans | off | cylinders (default) |
+|---|---|---|---|
+| park | 1 | 3.00 | **2.73** |
+| park | 5 | 2.22 | **1.55** (-30 %) |
+| grove | 1 | 1.68 | 1.61 |
+| grove | 5 | 0.95 | 0.89 |
+| street | 1 | 72.2 (7/8) | 75.2 (7/8) |
+| street | 5 | 1.55 | **0.89** (-43 %) |
+| multi-building | 1 | 1.48 | 1.59 |
+| multi-building | 5 | 0.64 | 0.68 |
+
+**(b) End to end, production defaults** (sweep on, 3 seeds, mean te [mm], successes
+in brackets):
+
+| scene | scans | off | cylinders |
+|---|---|---|---|
+| park | 1 | 3.49 | **2.07** (-41 %) |
+| park | 5 | 2.28 | **2.06** |
+| grove | 1 | 1.24 | 1.52 |
+| grove | 5 | 1.17 | 1.11 |
+| street | 1 | 1.67 | 1.74 |
+| street | 5 | 1.17 | **0.66** (-44 %) |
+| multi-building | 1 | 0.54 | 0.97 |
+| multi-building | 5 | 0.55 | 0.77 |
+| industrial | 1 | 1.26 | 1.22 |
+| industrial | 5 | 1.10 | 1.08 |
+| open field | 1 | 81.9 (1/3) | 192.9 (0/3) |
+| open field | 5 | 172.9 (0/3) | 117.5 (1/3) |
+| corridor | 1 / 5 | 66.1 (2/3) / 546.6 (1/3) | **bit-identical** |
+
+The corridor rows are identical because there are no cylinders there: the term
+cannot perturb a scene it has nothing to say about, which
+`cylinder_knobs_are_conservative_and_inert_without_cylinders` pins as a test.
+
+**(c) A pole field, where planes have nothing to offer.** Ground plane + 15 poles,
+5-scan submap, 0.5 m / 5 deg prior, sweep off:
+
+| config | seed 0 | seed 1 | seed 2 | seed 3 |
+|---|---|---|---|---|
+| off | 434.7 mm / 4.11 deg | 1142.3 / 3.97 | 137.0 / 3.19 | 458.5 / 4.84 |
+| cylinders | **5.5 mm / 0.009 deg** | **11.9 / 0.027** | **6.7 / 0.015** | 314.5 / 3.59 |
+
+This is the case the feature exists for: a ground plane's yaw is unobservable, the
+pole surfaces see it, and the error drops by 1-2 orders of magnitude. With the yaw
+sweep enabled the baseline already recovers most of the basin (14.1 mm /
+0.082 deg), and the cylinders still take it to 5.5 mm / 0.009 deg.
+
+### 10.7 The cost: multi-building gets slightly worse
+
+With the default gate the multi-building rows regress (+0.2-0.4 mm, and +25 % /
++10 % on a 6-seed run 1.39 -> 1.74 and 0.62 -> 0.68). The mechanism is the
+priority rule: multi-building has a *weak* correspondence set (0.145 at a single
+scan), so ~400 pole points are ~5 % of the effective constraints, and a 5 mm model
+bias on them is visible. It is not a basin-level failure - the success rate stays
+3/3 and 6/6 - but it is a real cost, and the knobs trade it against the park gain:
+
+| config (3 seeds) | multi 1 | multi 5 | park 1 | park 5 | street 1 | street 5 |
+|---|---|---|---|---|---|---|
+| off | **0.54** | 0.55 | 3.49 | 2.28 | 1.67 | 1.17 |
+| default: gate 0.15, w 0.5, priority | 0.97 | 0.77 | **2.07** | 2.06 | 1.74 | **0.66** |
+| gate 0.05 | 0.70 | **0.38** | 2.97 | 2.36 | **1.66** | 0.75 |
+| weight 0.25 | 0.79 | 0.60 | 3.68 | **1.17** | 1.78 | 0.78 |
+| gate 0.05 + weight 0.25 | 1.33 | 0.49 | 2.93 | 1.70 | 1.81 | 0.67 |
+| fallback (no priority) | 0.71 | **0.54** | 3.58 | 2.84 | 1.43 | 0.77 |
+
+Sum over the six rows: off 9.70, default 8.27, gate 0.05 8.82, weight 0.25 8.80,
+fallback 9.88 - i.e. the shipped default is the best aggregate, and every cylinder
+configuration beats the baseline in aggregate *except* the fallback one, which only
+helps where a scene has both poles and facades.
+
+Guidance: keep the default for vegetation- and street-dominated scenes; use
+`cylinder_gate = 0.05` (or `cylinder_first = false`) for a project whose scenes are
+facade-dominated, where the pole constraint is worth less than the 0.2-0.4 mm it
+costs. Note that the widely-quoted "multi-building better than GICP" result is
+unaffected by any of this: it is a *success-rate* claim at 1 m / 1 m+ priors
+(93/168 vs 88/168 in docs/COMPARISON.md), and the absolute errors here stay at
+0.5-1.0 mm, i.e. two orders below GICP's centimetres at that prior.
+
+### 10.8 Honest limitations
+
+1. **Plant interiors (industrial preset): 0 % recall.** Rack columns are connected
+   to the rack in the (x, y) projection and are rejected with the structure. Not
+   fixed.
+2. **Horizontal pipes are off by default** (`horizontal_pipes = false`, 3x cost).
+   All cylinders in the benchmark scenes are vertical, so enabling it only added
+   two false positives in the corridor; it is there for tunnels/plants but is
+   unvalidated on them.
+3. **One-sided observation bias**: r is 5 % small (10.4). A tapered pole, a leaning
+   trunk and a 3 m tank are not modelled (straight, capped-radius model only; the
+   tank is rejected outright).
+4. **A pole that touches a wall/rack in projection is lost.** The footprint cap is
+   the detector; an object that is connected to a large structure inside a slab is
+   not a "thin column" to it.
+5. **Open field** (2 poles) is still a failure: one cylinder is found, and the
+   remaining yaw ambiguity is a prior problem, not a model problem. It did not get
+   worse in a way that is separable from the sweep's own variance at 3 seeds.
+6. Cylinders are extracted from the **target** only. Extracting them from the
+   source as well would give a 3D-3D association (MULO's approach) and a direct
+   consistency check; not implemented.

@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Levenberg-Marquardt registration of a point cloud against a BIEVR voxel map.
+//
+// This is the port of COIN-BIEVR's `coin_bievr::LsqRegistration`
+// (ls_optimizer.cpp) to a standalone scan-to-map / scan-to-scan solver. The
+// residuals are unchanged:
+//
+//   geometry  : r_g = p_img.z - I_bump(u, v)                       [m]
+//   intensity : r_i = w_I * (I_scan - I_img(u, v))                 [m]
+//
+// with (u, v) the projection of the point into the voxel's plane-aligned image
+// and I_* masked bilinear interpolants of the smoothed images. Both residuals
+// share the same 6D Jacobian block, evaluated for the right (body frame)
+// perturbation T <- T * Exp(xi).
+//
+// Additions over the reference implementation, all optional:
+//   * eigen-analysis of the normal equations with projection of the update onto
+//     the observable subspace (degeneracy handling, no IMU prior needed),
+//   * a correspondence distance gate,
+//   * a soft prior towards the initial guess,
+//   * diagnostics (condition number, effective points, degeneracy axes).
+
+#ifndef PCL_BIEVR_BIEVR_SOLVER_H_
+#define PCL_BIEVR_BIEVR_SOLVER_H_
+
+#include <limits>
+#include <vector>
+
+#include "pcl_bievr/bievr_common.h"
+#include <unordered_map>
+
+#include "pcl_bievr/bievr_cylinder.h"
+#include "pcl_bievr/bievr_voxel_map.h"
+
+namespace bievr {
+
+/// Robust loss used for both the residuals and the cost.
+enum class LossType {
+  /// Geman-McClure: smooth and *saturating*. Every residual costs at most
+  /// 0.5 * delta^2, and an unmatched point is charged exactly that, so the
+  /// objective does not jump when a correspondence appears or disappears. This
+  /// is what makes a plain multi-start / coarse-to-fine solve stable without a
+  /// motion prior (default).
+  kGemanMcClure = 0,
+  /// Huber, matching COIN-BIEVR. Only the matched residuals are summed, so the
+  /// objective changes when correspondences change; kept for compatibility and
+  /// for comparisons.
+  kHuber = 1
+};
+
+struct SolverConfig {
+  LossType loss = LossType::kGemanMcClure;
+  int max_iterations = 30;      ///< outer iterations
+  int lm_max_iterations = 20;   ///< LM damping retries per iteration
+  double huber_delta = 0.1;     ///< geometric robust threshold [m]
+  double huber_delta_intensity = 0.1;
+  bool use_intensity = true;
+  /// Scales the raw intensity difference into metres. COIN-BIEVR uses 0.0015 for
+  /// intensities normalised to [0, 255]; keep that convention.
+  double intensity_weight = 0.0015;
+  /// Reject correspondences whose point-to-plane residual exceeds this [m].
+  /// <= 0 disables the gate (the robust weight already bounds the influence).
+  double max_correspondence_distance = 0.0;
+  /// When a source point finds no usable pixel in any map of the cascade, fall
+  /// back to the *plane* of the finest planar patch that contains it: residual
+  /// n^T (p - c) with the patch normal and centroid (no height image involved, so
+  /// the curvature bias of a coarse image is not introduced). The weight is the
+  /// square root of this factor times the robust weight; 0 disables the term.
+  /// This is what keeps the ~90 % of points that a sparse scan leaves without a
+  /// resolved pixel inside the problem, which is the main accuracy/robustness
+  /// lever against point-to-point/point-to-plane ICP and GICP.
+  double plane_fallback_weight = 0.0;
+  /// Weight of the *unstructured* fallback, i.e. the residual used where no
+  /// planar patch exists at all (grass, foliage, trunks, poles, rubble - the
+  /// scene types where a point-to-plane model has nothing to fit). Two cases,
+  /// both decided from the PCA of the points inside the target voxel:
+  ///
+  ///   * 1-D voxel (`sqrt(lambda1) < line_spread_ratio * voxel_size`): the
+  ///     points lie along a line, e.g. a trunk/pole crossing the voxel, or a
+  ///     single scan ring on a curved surface. The line *position* is well
+  ///     determined, so the two residuals perpendicular to it (`e0`, `e1`) are
+  ///     point-to-line distances: exact, unbiased, and they add exactly the
+  ///     constraint a pole gives (2 of 3 translations).
+  ///   * anything else (a "blob", e.g. a crown or a grass tuft): only
+  ///     point-to-centroid residuals are available, which are quantised to half
+  ///     a voxel and therefore *biased*; they are added with
+  ///     `blob_weight` (0 = off by default) and only along the voxel's principal
+  ///     axes, which is GICP's whitening without the k-NN search.
+  ///
+  /// Both are only reached when the height image *and* the planar fallback
+  /// failed, so they never perturb a well-conditioned scene. 0 disables the
+  /// whole term.
+  double line_weight = 0.0;
+  double blob_weight = 0.0;
+  /// A voxel is treated as 1-D when the in-plane spread is below this fraction
+  /// of the voxel edge (`sqrt(lambda1) < ratio * voxel_size`).
+  double line_spread_ratio = 0.35;
+  /// Weight of the *second* (in-plane) axis of a 1-D voxel. A single scan ring
+  /// crossing a ground voxel is 1-D: its minimum-variance axis is the surface
+  /// normal (a valid point-to-plane constraint) but its in-plane perpendicular is
+  /// a *tangential* direction of the surface, and constraining that forbids
+  /// sliding along the ground - which is what turned the open field into a 3.6 m
+  /// error. Kept separate and 0 by default: only the well-determined axis is used.
+  double line_perp_weight = 0.0;
+  /// Weight of the **point-to-cylinder** residual (see bievr_cylinder.h). A source
+  /// point that lies on the surface of a validated cylinder (pole, trunk, pipe)
+  /// uses `||(I - a a^T)(p - c)|| - r` instead of the patch residual, because the
+  /// patch plane of a pole strip is offset from the real axis by ~the radius,
+  /// while the cylinder axis is estimated from the whole pole. The residual
+  /// constrains the two translations perpendicular to the axis, i.e. exactly the
+  /// information the plane model cannot see. 0 disables the term (the solver's
+  /// default: the pipeline enables it and injects the models via setCylinders, so
+  /// a bare Solver behaves exactly as before). A weight below 1 (the pipeline uses
+  /// 0.5) compensates for the ~5 % radius shrink that the extraction inherits from
+  /// observing a pole from one side with range noise.
+  double cylinder_weight = 0.0;
+  /// |radial distance - radius| gate of the cylinder residual [m].
+  double cylinder_gate = 0.15;
+  /// Give the cylinder residual priority over the patch correspondence (a pole
+  /// strip is *planar*, so without priority the biased patch would win), instead
+  /// of using it only where no patch exists.
+  bool cylinder_first = true;
+  /// Minimum number of target points a voxel needs before its PCA is trusted for
+  /// the unstructured fallback (the map's own `min_points_per_voxel`).
+  int structure_min_points = 4;
+  /// Only use the unstructured fallback on maps whose voxel is at most this large
+  /// [m]; <= 0 means "any size". This matters: at a 1-2 m coarse voxel a flat
+  /// open field is full of thin slivers that *look* 1-D, and their centroid-based
+  /// residuals are biased by up to half the voxel, which is what turned a
+  /// 172 mm open-field error into 3.6 m in the first measurement. The pipeline
+  /// therefore enables the term only on the finest level.
+  double structure_max_voxel = 0.0;
+  /// Only use intensity residuals for points closer than this to the source
+  /// sensor origin [m]; <= 0 disables the limit (COIN-BIEVR uses 15 m for Ouster).
+  double intensity_max_range = 0.0;
+
+  double rotation_epsilon = 1e-7;      ///< [rad]
+  double translation_epsilon = 1e-7;   ///< [m]
+  double cost_epsilon = 1e-10;         ///< relative cost improvement to stop
+
+  /// Project the LM update onto the well conditioned subspace of H. Directions
+  /// whose *scaled* eigenvalue is below `degeneracy_eigen_ratio * lambda_max` are
+  /// frozen, which is what keeps a scan-to-scan solve from drifting along
+  /// unobservable directions (e.g. yaw over an open field) without any IMU prior.
+  ///
+  /// "Scaled" means the eigen-analysis is done on
+  ///   H_s = S H S,  S = diag(1/L, 1/L, 1/L, 1, 1, 1),
+  /// with L the mean range of the source cloud. The rotational Jacobian is
+  /// proportional to the distance of a point from the sensor, so dividing the
+  /// rotation block by L puts rotations [rad * L = m] and translations [m] into
+  /// the same unit and makes their eigenvalues comparable. (Normalising by
+  /// diag(H), as a correlation matrix would, destroys exactly the information
+  /// that identifies a *weakly* constrained direction, so it is not used.)
+  /// The reported eigenvalues are additionally divided by the largest one, so
+  /// they are dimensionless ratios in (0, 1].
+  bool use_degeneracy_projection = true;
+  double degeneracy_eigen_ratio = 1e-4;
+  /// Report directions below this scaled eigenvalue fraction as "weak" too (the
+  /// solver still uses them). Only used for diagnostics.
+  double weak_eigen_ratio = 1e-2;
+  /// Soft prior towards the initial guess (0 disables). Units: information per
+  /// (m^2) and per (rad^2).
+  double prior_translation_weight = 0.0;
+  double prior_rotation_weight = 0.0;
+
+  /// Upper bound on the number of source points used by the solver (safety net).
+  int64_t max_source_points = 200000;
+  /// Minimum fraction of source points that must find a correspondence for the
+  /// result to be reported as valid.
+  double min_correspondence_ratio = 0.1;
+  /// Minimum absolute number of correspondences for a valid result.
+  int min_correspondence_count = 20;
+};
+
+/// Diagnostics produced by Solver::align().
+struct SolverResult {
+  bool converged = false;
+  bool valid = false;  ///< converged AND enough correspondences
+  int iterations = 0;
+  int effective_points = 0;      ///< points with a geometric correspondence
+  int intensity_points = 0;      ///< points that also had a photometric residual
+  int total_points = 0;
+  double correspondence_ratio = 0.0;
+  double initial_cost = 0.0;
+  double final_cost = 0.0;
+  double condition_number = std::numeric_limits<double>::infinity();
+  /// Ascending eigenvalues of the final normal equations, and the corresponding
+  /// directions in the tangent space at the final pose. The first
+  /// `num_degenerate` columns are the unobservable directions.
+  Vector6d degeneracy_eigenvalues = Vector6d::Zero();
+  Matrix6d degeneracy_eigenvectors = Matrix6d::Identity();
+  int num_degenerate = 0;
+  /// Directions below `weak_eigen_ratio` (scaled, relative eigenvalue) - a
+  /// superset of the degenerate ones, useful to detect *weakly* constrained
+  /// geometry.
+  int num_weak = 0;
+  Matrix6d H = Matrix6d::Zero();
+};
+
+class Solver {
+ public:
+  /// `source` is a 3xN matrix of points in the source frame. `source_intensities`
+  /// (optional) must be one value per point, negative = unknown. The map and the
+  /// point matrix must outlive the solver.
+  Solver(const VoxelMap& map, const Matrix3X& source,
+         const std::vector<double>* source_intensities, const SolverConfig& config);
+
+  /// Multi-scale correspondence cascade: `maps` must be ordered from the finest
+  /// to the coarsest voxel size. For every source point the first map that
+  /// yields a *usable* patch (planar voxel, valid pixel, residual inside the
+  /// gate) provides the correspondence. This is the multi-resolution map idea:
+  /// fine patches give the accurate but sparse residuals where the data is
+  /// dense, coarse patches keep the point in the problem where it is not (e.g. a
+  /// single-scan target), so both the accuracy *and* the correspondence ratio
+  /// improve at no extra map-building cost when the pyramid levels are reused.
+  /// All maps must be expressed in the same frame (the target frame).
+  Solver(const std::vector<const VoxelMap*>& maps, const Matrix3X& source,
+         const std::vector<double>* source_intensities, const SolverConfig& config);
+
+  /// Same, plus a list of coarser maps used only for the photometric residual
+  /// (see `intensity_maps_`). `intensity_maps` may be empty.
+  Solver(const std::vector<const VoxelMap*>& maps,
+         const std::vector<const VoxelMap*>& intensity_maps, const Matrix3X& source,
+         const std::vector<double>* source_intensities, const SolverConfig& config);
+
+  /// Cylinders of the target (see bievr_cylinder.h). The pointer must stay valid
+  /// for the lifetime of the solver; a null pointer or an empty list disables the
+  /// point-to-cylinder residual.
+  void setCylinders(const std::vector<Cylinder>* cylinders);
+
+  /// Runs the optimisation. `T` is the initial guess on input and the estimate on
+  /// output. Returns result().valid.
+  bool align(Isometry3d& T);
+
+  /// Mean robust loss over all source points at pose `T` (matched points
+  /// contribute their loss, unmatched points the saturation value). No state is
+  /// modified; used for hypothesis ranking and by the unit tests.
+  double evaluateCost(const Isometry3d& T) const;
+
+  /// Normal equations of the robust cost at pose `T` (no state change). Exposed
+  /// for the Jacobian unit tests and for degeneracy analysis on a given pose.
+  void linearizeAt(const Isometry3d& T, Matrix6d& H, Vector6d& b, int* effective = nullptr,
+                   int* intensity = nullptr) const;
+
+  const SolverResult& result() const { return result_; }
+  const SolverConfig& config() const { return config_; }
+
+ private:
+  struct Stats {
+    int effective = 0;
+    int intensity = 0;
+    int unmatched = 0;
+  };
+
+  /// Accumulates the normal equations / cost at pose T. H and b may be nullptr.
+  /// The cost is the mean per-point loss (see LossType).
+  double linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* stats,
+                   bool penalize_unmatched) const;
+  double lossValue(double r, double delta) const;
+  double lossWeight(double r, double delta) const;
+  double lossSaturation(double delta) const;
+  void solveDamped(const Matrix6d& H, const Vector6d& b, double lambda, Vector6d& delta) const;
+  bool isConverged(const Vector6d& delta, double relative_cost_change) const;
+  void analyzeDegeneracy(const Matrix6d& H);
+
+  const std::vector<const VoxelMap*> maps_;  ///< finest -> coarsest
+  const std::vector<Cylinder>* cylinders_ = nullptr;
+  /// Spatial hash of the cylinders (cell -> cylinder indices), built by
+  /// setCylinders. Iterating a 40-pole list per source point per iteration was
+  /// ~20 % of the runtime; the hash makes it negligible.
+  struct CylinderCell {
+    int64_t x = 0, y = 0, z = 0;
+    bool operator==(const CylinderCell& o) const { return x == o.x && y == o.y && z == o.z; }
+  };
+  struct CylinderCellHash {
+    size_t operator()(const CylinderCell& c) const;
+  };
+  std::unordered_map<CylinderCell, std::vector<int>, CylinderCellHash> cylinder_grid_;
+  double cylinder_cell_ = 0.5;
+  /// Optional coarser maps used *only* for the photometric residual. The
+  /// geometric residual needs the finest patch (a coarse height image is a
+  /// biased surrogate of the surface), but the photometric residual needs a
+  /// patch whose intensity image still resolves texture: a window grid of 2.4 m
+  /// is invisible inside a 0.25 m patch (its intensity image is flat, so the
+  /// photometric Jacobian vanishes), while a 1.0 m patch has 10 cm pixels and
+  /// sees the grid. Decoupling the two scales is what makes facades informative
+  /// along their own plane.
+  const std::vector<const VoxelMap*> intensity_maps_;
+  const Matrix3X* source_ = nullptr;
+  const std::vector<double>* intensities_ = nullptr;
+  Matrix3X source_buffer_;            ///< storage only used when subsampling
+  std::vector<double> intensity_buffer_;
+  SolverConfig config_;
+  bool use_intensity_ = false;
+  std::vector<Matrix3d> skew_source_;
+  std::vector<double> source_ranges_;
+  double characteristic_length_ = 1.0;  ///< mean range L, see SolverConfig
+  SolverResult result_;
+  Isometry3d T_prior_ = Isometry3d::Identity();
+  double lambda_ = -1.0;
+};
+
+}  // namespace bievr
+
+#endif  // PCL_BIEVR_BIEVR_SOLVER_H_

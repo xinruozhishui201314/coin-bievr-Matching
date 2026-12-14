@@ -1,0 +1,11 @@
+build/
+build-*/
+install/
+*.o
+*.a
+*.so
+*.so.*
+compile_commands.json
+.cache/
+.vscode/
+.idea/
