@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "pcl_bievr/bievr_common.h"
@@ -456,12 +457,95 @@ struct PipelineResult {
   std::vector<double> hypothesis_costs;
 };
 
+/// A target cloud prepared once for repeated (scan-to-map) registration.
+///
+/// Everything that depends on the *target only* is built here: the pyramid of
+/// voxel maps, the cylinder models, the k-NN plane index and the index the
+/// fitness metrics query. registerToMap() then runs the per-frame half (source
+/// sampling, hypotheses, refinement, metrics) against it.
+///
+/// The handle is immutable once built. registerToMap() is const and may be
+/// called concurrently with the same handle (every solver keeps its own state).
+/// It is not a self-invalidating cache: if the target cloud or a map-affecting
+/// setting changes, build a new handle. `bievr::Registration` does that
+/// automatically (see Registration::alignToPreparedTarget()).
+class PreparedMap {
+ public:
+  PreparedMap();
+  ~PreparedMap();
+  PreparedMap(PreparedMap&&) noexcept;
+  PreparedMap& operator=(PreparedMap&&) noexcept;
+  PreparedMap(const PreparedMap&) = delete;
+  PreparedMap& operator=(const PreparedMap&) = delete;
+
+  /// True when the handle holds a usable map (the target cloud was not empty).
+  bool empty() const;
+  /// The config that was baked into the maps: preset expanded, level count
+  /// clamped to the target extent, voxel/pixel/loss-delta cascade fixed.
+  const PipelineConfig& config() const;
+  /// Pyramid levels actually built (after the extent clamp).
+  int numLevels() const;
+  /// One-off cost: map_build_ms, cylinders_ms, point_planes_ms, metrics_ms (the
+  /// metric k-NN index). Everything else in PipelineTiming is per-frame.
+  const PipelineTiming& buildTiming() const;
+  /// Fingerprint of the inputs the maps were built from; see
+  /// preparedMapSignature(). Bit-identical inputs => identical maps.
+  std::uint64_t signature() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  friend PipelineResult registerToMap(const PreparedMap&, const Matrix3X&,
+                                      const std::vector<double>*, const Isometry3d&, PipelineConfig);
+  friend PreparedMap prepareMap(const Matrix3X&, const std::vector<double>*, PipelineConfig);
+};
+
+/// Fingerprint of everything a PreparedMap depends on: the target points, the
+/// target intensities and the map-affecting settings (voxel/pixel/level
+/// cascade, map integrator, cylinder and plane models, metric index). Not the
+/// per-frame settings (weights, iterations, source sampling, validation gates).
+/// Costs one pass over the target (~2 ms per 100 k points).
+std::uint64_t preparedMapSignature(const Matrix3X& target,
+                                   const std::vector<double>* target_intensity,
+                                   const PipelineConfig& config);
+
+/// Builds the target side of the pipeline. Never throws on an empty target: the
+/// returned handle is then empty() and registerToMap() returns the initial
+/// guess, exactly like align() does for an empty cloud.
+PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target_intensity,
+                       PipelineConfig config);
+
+/// Registers `source` against a prepared target - the per-frame half of align().
+///
+/// `config` must describe the same map-affecting settings the handle was built
+/// with; if it does not, the geometry falls back to the prepared values (the
+/// handle wins, because the maps are already built) and only the per-frame
+/// settings are taken from `config`. Results are bit-identical to
+/// align(target, target_intensity, source, source_intensity, guess, config).
+/// `elapsed_ms` and `timing` cover the per-frame work only; add
+/// PreparedMap::buildTiming() for the amortised one-off cost.
+PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source,
+                             const std::vector<double>* source_intensity,
+                             const Isometry3d& initial_guess, PipelineConfig config);
+
+/// Convenience overload.
+inline PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source,
+                                    const Isometry3d& initial_guess,
+                                    const PipelineConfig& config) {
+  return registerToMap(prepared, source, nullptr, initial_guess, config);
+}
+
 /// Runs the full registration pipeline.
 ///
 /// `target` (3xN) is the reference cloud, `source` (3xM) the cloud to align.
 /// `target_intensity` / `source_intensity` are optional, one value per point,
 /// negative = unknown. Coordinates must be in metres and the clouds must already
 /// be de-distorted. Returns a result even on failure: check `valid`.
+///
+/// This is exactly `registerToMap(prepareMap(target, target_intensity, config),
+/// source, source_intensity, initial_guess, config)`, with the result's timing
+/// and `elapsed_ms` covering both halves. Use the two-step form when one target
+/// serves several sources (a SLAM submap matched against consecutive scans).
 PipelineResult align(const Matrix3X& target, const std::vector<double>* target_intensity,
                      const Matrix3X& source, const std::vector<double>* source_intensity,
                      const Isometry3d& initial_guess, PipelineConfig config);

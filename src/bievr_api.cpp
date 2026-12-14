@@ -4,6 +4,55 @@
 
 namespace bievr {
 
+namespace {
+
+/// The intensity vector to hand to the pipeline: the caller's, but only when it
+/// actually matches the cloud (a stale vector must never be mixed into a cloud).
+const std::vector<double>* matchingIntensity(const std::vector<double>* intensity,
+                                             const Matrix3X& cloud) {
+  if (intensity == nullptr) return nullptr;
+  return (intensity->size() == static_cast<size_t>(cloud.cols())) ? intensity : nullptr;
+}
+
+}  // namespace
+
+void Registration::prepareTarget() {
+  if (target_ == nullptr) {
+    prepared_ = PreparedMap();
+    prepared_signature_ = 0;
+    return;
+  }
+  const std::vector<double>* target_intensity = matchingIntensity(target_intensity_, *target_);
+  prepared_ = prepareMap(*target_, target_intensity, config_);
+  prepared_signature_ = prepared_.signature();
+  ++prepared_builds_;
+}
+
+bool Registration::hasPreparedTarget() const {
+  return !prepared_.empty() && target_ != nullptr &&
+         prepared_signature_ ==
+             preparedMapSignature(*target_, matchingIntensity(target_intensity_, *target_), config_);
+}
+
+bool Registration::alignToPreparedTarget(const Isometry3d& initial_guess) {
+  if (target_ == nullptr || source_ == nullptr) {
+    result_ = PipelineResult();
+    result_.T = initial_guess;
+    return false;
+  }
+  const std::vector<double>* target_intensity = matchingIntensity(target_intensity_, *target_);
+  const std::vector<double>* source_intensity = matchingIntensity(source_intensity_, *source_);
+  // The signature covers the target cloud, its intensities and the map-affecting
+  // settings, so a frame can change its iteration budget without paying for a
+  // rebuild while a changed submap always invalidates.
+  if (prepared_.empty() || prepared_signature_ !=
+                               preparedMapSignature(*target_, target_intensity, config_)) {
+    prepareTarget();
+  }
+  result_ = registerToMap(prepared_, *source_, source_intensity, initial_guess, config_);
+  return result_.valid;
+}
+
 bool Registration::align(const Isometry3d& initial_guess) {
   if (target_ == nullptr || source_ == nullptr) {
     result_ = PipelineResult();

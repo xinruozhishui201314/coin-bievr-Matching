@@ -32,6 +32,8 @@
 #define PCL_BIEVR_BIEVR_POINT_PLANE_H_
 
 #include <cstdint>
+#include <atomic>
+#include <memory>
 #include <vector>
 
 #include "pcl_bievr/bievr_common.h"
@@ -88,8 +90,14 @@ class PointPlaneIndex {
   /// the plane of that target point: its k-NN centroid and unit normal.
   bool planeAt(const Vector3d& p, Vector3d* centroid, Vector3d* normal) const;
 
-  /// The plane of index point `id` (cached). Returns false when the
-  /// neighbourhood is not planar or too sparse.
+  /// The plane of index point `id` (fitted lazily, cached). Returns false when
+  /// the neighbourhood is not planar or too sparse.
+  ///
+  /// Safe to call from several threads at once: a slot is claimed before it is
+  /// fitted, the fit is published once, and every writer of a given slot would
+  /// produce the same values anyway. The cache is what makes an index reusable
+  /// across frames (scan-to-map) cheap: a target point that was fitted once is
+  /// never fitted again, whichever source cloud asks for it next.
   bool planeOf(int64_t id, Vector3d* centroid, Vector3d* normal) const;
 
   /// Number of index points whose plane has been computed and accepted (a cheap
@@ -102,13 +110,21 @@ class PointPlaneIndex {
   const PointPlaneConfig& config() const { return config_; }
 
  private:
+  /// Fits the plane of index point `id` without touching the cache.
+  bool fitPlane(int64_t id, Vector3d* centroid, Vector3d* normal) const;
+
+  /// Cache slot states. Claiming a slot goes 0 -> 1 (computing) -> 2/3 (done);
+  /// the atomic is what lets several threads query one index concurrently.
+  enum : uint8_t { kUnresolved = 0, kComputing = 1, kValid = 2, kRejected = 3 };
+
   PointPlaneConfig config_;
   Matrix3X points_;
   NearestNeighborIndex tree_;
   mutable std::vector<Vector3d> centroid_;
   mutable std::vector<Vector3d> normal_;
-  mutable std::vector<uint8_t> state_;  ///< 0 = not computed, 1 = valid, 2 = rejected
-  mutable int valid_count_ = 0;
+  mutable std::unique_ptr<std::atomic<uint8_t>[]> state_;
+  mutable size_t state_size_ = 0;
+  mutable std::atomic<int> valid_count_{0};
   double build_ms_ = 0.0;
   double thin_ms_ = 0.0;
 };

@@ -7,11 +7,13 @@
 //   ./test_bievr <name>     run only the tests whose name contains <name>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <random>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -1352,6 +1354,472 @@ TEST(fallback_resolution_matches_the_reference_path) {
   CHECK(resolved > 1500);
   CHECK(containing > 500);
   CHECK(different_from_centroid > 0);  // both branches are actually exercised
+}
+
+// ---------------------------------------------------------------------------
+// Scan-to-map: the target side built once, reused by every frame
+// ---------------------------------------------------------------------------
+/// Bit-for-bit comparison of two pipeline results. Timings are wall clock and are
+/// deliberately excluded; `plane_count` is false for a frame that reuses an
+/// already warmed plane cache (that diagnostic counts every plane fitted so far,
+/// not the ones this frame happened to touch).
+void checkIdenticalResults(const bievr::PipelineResult& a, const bievr::PipelineResult& b,
+                           bool compare_plane_count = true) {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) CHECK(a.T.matrix()(r, c) == b.T.matrix()(r, c));
+  }
+  CHECK(a.converged == b.converged);
+  CHECK(a.valid == b.valid);
+  CHECK(a.intensity_used == b.intensity_used);
+  CHECK(a.iterations == b.iterations);
+  CHECK(a.effective_points == b.effective_points);
+  CHECK(a.total_points == b.total_points);
+  CHECK(a.correspondence_ratio == b.correspondence_ratio);
+  CHECK(a.fitness_score == b.fitness_score);
+  CHECK(a.inlier_ratio == b.inlier_ratio);
+  CHECK(a.condition_number == b.condition_number);
+  CHECK(a.num_degenerate == b.num_degenerate);
+  CHECK(a.num_weak == b.num_weak);
+  CHECK((a.degeneracy_eigenvalues - b.degeneracy_eigenvalues).cwiseAbs().maxCoeff() == 0.0);
+  CHECK((a.degeneracy_eigenvectors - b.degeneracy_eigenvectors).cwiseAbs().maxCoeff() == 0.0);
+  CHECK(a.initial_cost == b.initial_cost);
+  CHECK(a.final_cost == b.final_cost);
+  CHECK(a.cost_ratio == b.cost_ratio);
+  CHECK(a.num_cylinders == b.num_cylinders);
+  CHECK(a.cylinder_points == b.cylinder_points);
+  CHECK(a.num_source_cylinders == b.num_source_cylinders);
+  CHECK(a.cylinder_matches == b.cylinder_matches);
+  CHECK(a.relative_cylinder_points == b.relative_cylinder_points);
+  CHECK(a.point_plane_points == b.point_plane_points);
+  if (compare_plane_count) CHECK(a.num_point_planes == b.num_point_planes);
+  CHECK(a.num_hypotheses == b.num_hypotheses);
+  CHECK(a.best_hypothesis == b.best_hypothesis);
+  CHECK(a.hypothesis_costs.size() == b.hypothesis_costs.size());
+  if (a.hypothesis_costs.size() == b.hypothesis_costs.size()) {
+    for (size_t i = 0; i < a.hypothesis_costs.size(); ++i) {
+      CHECK(a.hypothesis_costs[i] == b.hypothesis_costs[i]);
+    }
+  }
+  CHECK(a.levels.size() == b.levels.size());
+  if (a.levels.size() != b.levels.size()) return;
+  for (size_t i = 0; i < a.levels.size(); ++i) {
+    const bievr::LevelReport& x = a.levels[i];
+    const bievr::LevelReport& y = b.levels[i];
+    CHECK(x.level == y.level);
+    CHECK(x.voxel_size == y.voxel_size);
+    CHECK(x.pixel_size == y.pixel_size);
+    CHECK(x.loss_delta == y.loss_delta);
+    CHECK(x.map_voxels == y.map_voxels);
+    CHECK(x.source_points == y.source_points);
+    CHECK(x.iterations == y.iterations);
+    CHECK(x.converged == y.converged);
+    CHECK(x.valid == y.valid);
+    CHECK(x.initial_cost == y.initial_cost);
+    CHECK(x.final_cost == y.final_cost);
+    CHECK(x.correspondence_ratio == y.correspondence_ratio);
+    CHECK(x.effective_points == y.effective_points);
+  }
+}
+
+Eigen::Isometry3d shiftedGuess(const Eigen::Isometry3d& truth, double dx, double dz = 0.05) {
+  Eigen::Isometry3d guess = truth;
+  guess.translation() += Eigen::Vector3d(dx, 0.0, dz);
+  return guess;
+}
+
+TEST(scan_to_map_first_frame_is_bit_identical_to_align) {
+  // The reuse path must not be an approximation: registering one source against a
+  // prepared map has to reproduce the single-shot pipeline bit for bit, including
+  // the diagnostics a caller uses to decide whether to trust the result.
+  struct Case {
+    const char* name;
+    scene::Scene scene;
+    int target_scans;
+  };
+  const Case cases[] = {{"park", scene::makeParkScene(1, 30.0), 1},
+                        {"multi_building", scene::makeMultiBuildingScene(4), 2}};
+  for (const Case& c : cases) {
+    const scene::ScanPair pair = makePair(c.scene, c.target_scans);
+    const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+    const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+    const std::vector<double> ti = scene::toIntensities(pair.target);
+    const std::vector<double> si = scene::toIntensities(pair.source);
+    bievr::PipelineConfig config;  // the accurate default: every term enabled
+
+    const bievr::PreparedMap prepared = bievr::prepareMap(target, &ti, config);
+    CHECK(!prepared.empty());
+    CHECK(prepared.numLevels() == 4);
+    CHECK(prepared.buildTiming().map_build_ms > 0.0);
+    CHECK(prepared.buildTiming().point_planes_ms > 0.0);
+    CHECK(prepared.signature() == bievr::preparedMapSignature(target, &ti, config));
+    // The handle owns the map-side settings it was built with.
+    CHECK(prepared.config().voxel_size == config.voxel_size);
+    CHECK(prepared.config().num_levels == config.num_levels);
+
+    const Eigen::Isometry3d guess = shiftedGuess(pair.T_target_source, 0.5);
+    const bievr::PipelineResult one_shot = bievr::align(target, &ti, source, &si, guess, config);
+    const bievr::PipelineResult reused = bievr::registerToMap(prepared, source, &si, guess, config);
+    checkIdenticalResults(one_shot, reused);
+    CHECK(one_shot.valid);
+    // Structure of the split: the per-frame half does none of the map-side work.
+    CHECK(reused.timing.cylinders_ms == 0.0);
+    CHECK(reused.timing.point_planes_ms == 0.0);
+    CHECK(one_shot.timing.cylinders_ms > 0.0);
+    CHECK(one_shot.timing.point_planes_ms > 0.0);
+    // The per-frame build is only source sampling, which is a small fraction of a
+    // full map build on these scenes.
+    CHECK(reused.timing.map_build_ms < 0.5 * one_shot.timing.map_build_ms);
+  }
+}
+
+TEST(scan_to_map_shares_one_map_across_frames) {
+  // The scan-to-map case: one submap, a stream of scans. Every frame must be
+  // registered exactly as if it had been the only one.
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair map_frame = makePair(scene, 1, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(map_frame.target);
+  const std::vector<double> ti = scene::toIntensities(map_frame.target);
+  bievr::PipelineConfig config;
+  const bievr::PreparedMap prepared = bievr::prepareMap(target, &ti, config);
+  const std::uint64_t signature = prepared.signature();
+
+  // Three different noise realisations of the same scan pose (the same target
+  // frame, so the same ground-truth transform).
+  const unsigned seeds[] = {3, 11, 23};
+  int reused_frames = 0;
+  for (size_t f = 0; f < 3; ++f) {
+    const scene::ScanPair frame = makePair(scene, 1, seeds[f]);
+    const bievr::Matrix3X source = scene::toPointMatrix(frame.source);
+    const std::vector<double> si = scene::toIntensities(frame.source);
+    const Eigen::Isometry3d guess = shiftedGuess(map_frame.T_target_source, 0.4);
+    const bievr::PipelineResult one_shot = bievr::align(target, &ti, source, &si, guess, config);
+    const bievr::PipelineResult reused = bievr::registerToMap(prepared, source, &si, guess, config);
+    // The first frame meets an untouched plane cache, the later ones meet a cache
+    // the previous frame warmed: every number except that diagnostic must match.
+    checkIdenticalResults(one_shot, reused, /*compare_plane_count=*/f == 0);
+    CHECK(reused.num_point_planes >= one_shot.num_point_planes);
+    CHECK(reused.valid == one_shot.valid);
+    if (reused.valid == one_shot.valid) ++reused_frames;
+    // The handle itself must not drift: the signature describes the inputs.
+    CHECK(prepared.signature() == signature);
+  }
+  CHECK(reused_frames == 3);
+  // The same frame registered twice in a row is reproducible.
+  const scene::ScanPair frame = makePair(scene, 1, seeds[1]);
+  const bievr::Matrix3X source = scene::toPointMatrix(frame.source);
+  const std::vector<double> si = scene::toIntensities(frame.source);
+  const Eigen::Isometry3d guess = shiftedGuess(map_frame.T_target_source, 0.4);
+  const bievr::PipelineResult a = bievr::registerToMap(prepared, source, &si, guess, config);
+  const bievr::PipelineResult b = bievr::registerToMap(prepared, source, &si, guess, config);
+  checkIdenticalResults(a, b);
+}
+
+TEST(scan_to_map_handles_degenerate_inputs) {
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig config;
+  const Eigen::Isometry3d guess = shiftedGuess(pair.T_target_source, 0.4);
+  const bievr::Matrix3X empty(3, 0);
+
+  // An empty target prepares an empty handle, and registering against it returns
+  // the initial guess - exactly what align() does for an empty cloud.
+  const bievr::PreparedMap none = bievr::prepareMap(empty, nullptr, config);
+  CHECK(none.empty());
+  CHECK(none.numLevels() == 0);
+  CHECK(none.buildTiming().map_build_ms == 0.0);
+  const bievr::PipelineResult r_none = bievr::registerToMap(none, source, &si, guess, config);
+  CHECK(!r_none.valid);
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) CHECK(r_none.T.matrix()(r, c) == guess.matrix()(r, c));
+  }
+  CHECK(r_none.levels.empty());
+  // An empty source against a real map: same answer, no crash, no map damage.
+  const bievr::PreparedMap prepared = bievr::prepareMap(target, &ti, config);
+  const bievr::PipelineResult r_empty = bievr::registerToMap(prepared, empty, nullptr, guess, config);
+  CHECK(!r_empty.valid);
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) CHECK(r_empty.T.matrix()(r, c) == guess.matrix()(r, c));
+  }
+
+  // Intensity: a vector that does not match the cloud must be ignored, never
+  // mixed into the registration.
+  std::vector<double> too_short(4, 1.0);
+  const bievr::PipelineResult r_short =
+      bievr::registerToMap(prepared, source, &too_short, guess, config);
+  CHECK(!r_short.intensity_used);
+  CHECK(!r_short.levels.empty());
+  // All-unknown intensity (negative = unknown) counts as "no intensity".
+  std::vector<double> unknown(source.cols(), -1.0);
+  const bievr::PipelineResult r_unknown =
+      bievr::registerToMap(prepared, source, &unknown, guess, config);
+  CHECK(!r_unknown.intensity_used);
+  // And so does a per-frame config that switches the photometric term off.
+  bievr::PipelineConfig geom = config;
+  geom.use_intensity = false;
+  const bievr::PipelineResult r_geom = bievr::registerToMap(prepared, source, &si, guess, geom);
+  CHECK(!r_geom.intensity_used);
+  CHECK(r_geom.valid);
+  // A target without intensity can still serve frames that have some: the map was
+  // built without an intensity channel, so the photometric term stays off.
+  const bievr::PreparedMap geom_map = bievr::prepareMap(target, nullptr, config);
+  const bievr::PipelineResult r_no_target_i =
+      bievr::registerToMap(geom_map, source, &si, guess, config);
+  CHECK(!r_no_target_i.intensity_used);
+  CHECK(r_no_target_i.valid);
+  // ... and it lands on the same pose as the single-shot path without intensity.
+  const bievr::PipelineResult one_shot = bievr::align(target, nullptr, source, &si, guess, config);
+  checkIdenticalResults(one_shot, r_no_target_i);
+
+  // The level count is clamped to the target extent (a 1 m target cannot carry a
+  // 4 m voxel), and the reuse path reports exactly the levels align() builds.
+  bievr::Matrix3X tiny(3, 200);
+  for (Eigen::Index i = 0; i < tiny.cols(); ++i) {
+    tiny.col(i) = Eigen::Vector3d(0.3 * std::sin(0.7 * static_cast<double>(i)),
+                                  0.3 * std::cos(0.7 * static_cast<double>(i)),
+                                  0.2 * static_cast<double>(i % 5));
+  }
+  bievr::PipelineConfig many_levels;
+  many_levels.num_levels = 5;
+  const bievr::PreparedMap clamped = bievr::prepareMap(tiny, nullptr, many_levels);
+  CHECK(!clamped.empty());
+  CHECK(clamped.numLevels() < many_levels.num_levels);
+  const bievr::PipelineResult tiny_reused =
+      bievr::registerToMap(clamped, tiny, nullptr, Eigen::Isometry3d::Identity(), many_levels);
+  CHECK(tiny_reused.levels.size() == static_cast<size_t>(clamped.numLevels()));
+  const bievr::PipelineResult tiny_one_shot =
+      bievr::align(tiny, nullptr, tiny, nullptr, Eigen::Isometry3d::Identity(), many_levels);
+  checkIdenticalResults(tiny_one_shot, tiny_reused);
+}
+
+TEST(scan_to_map_signature_tracks_only_the_map_side) {
+  // The cache key decides whether a frame pays for a rebuild. It must be exact
+  // about the map and blind to the per-frame knobs, otherwise reuse either
+  // silently mixes settings (accuracy) or never happens (speed).
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  bievr::PipelineConfig base;
+  const std::uint64_t signature = bievr::preparedMapSignature(target, &ti, base);
+  CHECK(signature == bievr::preparedMapSignature(target, &ti, base));
+  CHECK(signature != 0u);
+  // map-affecting settings
+  {
+    bievr::PipelineConfig c = base; c.voxel_size = 0.4; c.pixel_size = 0.04;
+    CHECK(bievr::preparedMapSignature(target, &ti, c) != signature);
+  }
+  { bievr::PipelineConfig c = base; c.level_scale = 2.5; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.num_levels = 3; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.smooth_radius = 1; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.target_thin_leaf = 0.2; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.min_points_per_voxel = 6; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.use_planarity_check = false; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.planarity_threshold = 0.3; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.use_cylinders = false; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.cylinder.slab_thickness = 0.9; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.min_cylinder_points = 90; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.point_plane.k = 8; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.min_point_plane_points = 10; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.compute_fitness_metrics = false; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  { bievr::PipelineConfig c = base; c.coarsest_voxel_extent_ratio = 0.5; CHECK(bievr::preparedMapSignature(target, &ti, c) != signature); }
+  // per-frame settings: a frame may change them without paying for a rebuild
+  {
+    bievr::PipelineConfig c = base;
+    c.max_iterations = 5;
+    c.polish_iterations = 3;
+    c.max_source_points = 4000;
+    c.max_threads = 1;
+    c.min_correspondence_ratio = 0.5;
+    c.intensity_weight = 0.05;
+    c.cylinder_weight = 0.01;
+    c.plane_fallback_weight = 0.2;
+    c.max_hypotheses = 3;
+    c.search_yaw_deg = 5.0;
+    CHECK(bievr::preparedMapSignature(target, &ti, c) == signature);
+  }
+  // presets are expanded before hashing: the raw preset and its expansion are the
+  // same map, and they differ from the accurate default.
+  bievr::PipelineConfig raw;
+  raw.preset = bievr::PipelinePreset::kBalanced;
+  const std::uint64_t balanced = bievr::preparedMapSignature(target, &ti, raw);
+  CHECK(balanced == bievr::preparedMapSignature(
+                         target, &ti, bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kBalanced)));
+  CHECK(balanced != signature);
+  // The cloud itself and its intensities are part of the key: a mutated target (a
+  // rebuilt submap) or a new intensity channel must invalidate.
+  bievr::Matrix3X mutated = target;
+  mutated(0, 0) += 1e-6;
+  CHECK(bievr::preparedMapSignature(mutated, &ti, base) != signature);
+  CHECK(bievr::preparedMapSignature(target, nullptr, base) != signature);
+  std::vector<double> altered = ti;
+  altered[7] += 1.0;
+  CHECK(bievr::preparedMapSignature(target, &altered, base) != signature);
+  std::vector<double> wrong_size(5, 1.0);
+  CHECK(bievr::preparedMapSignature(target, &wrong_size, base) ==
+        bievr::preparedMapSignature(target, nullptr, base));
+}
+
+TEST(scan_to_map_registration_facade_reuses_the_map) {
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair map_frame = makePair(scene, 1, 3);
+  const scene::ScanPair frame = makePair(scene, 1, 11);
+  const bievr::Matrix3X target = scene::toPointMatrix(map_frame.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(frame.source);
+  const std::vector<double> ti = scene::toIntensities(map_frame.target);
+  const std::vector<double> si = scene::toIntensities(frame.source);
+  const Eigen::Isometry3d guess = shiftedGuess(map_frame.T_target_source, 0.4);
+
+  bievr::Registration reg;
+  reg.setInputTarget(target, &ti);
+  reg.setInputSource(source, &si);
+  CHECK(!reg.hasPreparedTarget());
+  CHECK(reg.getPreparedMapBuilds() == 0);
+  CHECK(reg.alignToPreparedTarget(guess));  // builds the map
+  CHECK(reg.getPreparedMapBuilds() == 1);
+  CHECK(reg.hasPreparedTarget());
+  CHECK(reg.isAlignmentValid());
+  const bievr::PipelineResult expected = bievr::align(target, &ti, source, &si, guess, reg.getConfig());
+  checkIdenticalResults(expected, reg.getResult());
+
+  // A per-frame setting changes nothing about the map: no rebuild.
+  reg.getConfig().max_iterations = 6;
+  reg.alignToPreparedTarget(guess);
+  CHECK(reg.getPreparedMapBuilds() == 1);
+  // ... and the result is still what the single-shot path produces with it.
+  const bievr::PipelineResult expected_fewer =
+      bievr::align(target, &ti, source, &si, guess, reg.getConfig());
+  checkIdenticalResults(expected_fewer, reg.getResult(), /*compare_plane_count=*/false);
+
+  // A map-affecting setting forces one rebuild, and the rebuilt map answers
+  // exactly as a single-shot alignment with the new setting would.
+  reg.setInputVoxelSize(0.4);
+  reg.alignToPreparedTarget(guess);
+  CHECK(reg.getPreparedMapBuilds() == 2);
+  CHECK(reg.getPreparedMap().config().voxel_size == 0.4);
+  const bievr::PipelineResult expected_voxel =
+      bievr::align(target, &ti, source, &si, guess, reg.getConfig());
+  checkIdenticalResults(expected_voxel, reg.getResult(), /*compare_plane_count=*/false);
+
+  // A mutated target (a submap that grew new points) invalidates the map.
+  bievr::Matrix3X grown = target;
+  grown.conservativeResize(3, target.cols() + 1);
+  grown.col(target.cols()) = target.col(0) + Eigen::Vector3d(0.01, 0.0, 0.0);
+  std::vector<double> grown_intensity = ti;
+  grown_intensity.push_back(ti[0]);
+  reg.setInputTarget(grown, &grown_intensity);
+  reg.alignToPreparedTarget(guess);
+  CHECK(reg.getPreparedMapBuilds() == 3);
+  CHECK(reg.getPreparedMap().signature() ==
+        bievr::preparedMapSignature(grown, &grown_intensity, reg.getConfig()));
+  // Explicit preparation is idempotent for an unchanged target.
+  reg.prepareTarget();
+  CHECK(reg.getPreparedMapBuilds() == 4);
+}
+
+TEST(point_plane_cache_is_thread_safe_and_reproducible) {
+  // The k-NN plane cache is fitted lazily, i.e. while several solver workers are
+  // already querying the index. Two things used to go wrong: a slot that another
+  // thread was still fitting was reported as "no plane" (a per-point decision
+  // that depended on the schedule), and the accepted-plane counter lost updates.
+  const scene::Scene scene = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X points = scene::toPointMatrix(pair.target);
+  const int ids = 1500;
+  // The index is built over a *thinned* copy of the cloud, so the ids address the
+  // thinned points: spread the probes over the index, not over the raw cloud.
+  int stride = 1;
+  {
+    bievr::PointPlaneIndex probe;
+    probe.build(points, bievr::PointPlaneConfig());
+    stride = std::max(1, static_cast<int>(probe.size()) / ids);
+  }
+
+  const auto query = [&](const bievr::PointPlaneIndex& index, int id, double* out) {
+    bievr::Vector3d centroid;
+    bievr::Vector3d normal;
+    out[0] = index.planeOf(id, &centroid, &normal) ? 1.0 : 0.0;
+    if (out[0] <= 0.0) return;
+    out[1] = centroid.x();
+    out[2] = centroid.y();
+    out[3] = centroid.z();
+    out[4] = normal.x();
+    out[5] = normal.y();
+    out[6] = normal.z();
+  };
+
+  bievr::PointPlaneConfig config;
+  bievr::PointPlaneIndex serial;
+  serial.build(points, config);
+  std::vector<double> serial_planes(static_cast<size_t>(ids) * 7u, 0.0);
+  for (int i = 0; i < ids; ++i) {
+    query(serial, i * stride, &serial_planes[static_cast<size_t>(i) * 7u]);
+  }
+  CHECK(serial.numPlanesComputed() == ids);
+  CHECK(serial.numPlanesValid() > 0);
+
+  // Same queries, four threads, disjoint slots, a different interleaving.
+  bievr::PointPlaneIndex shared;
+  shared.build(points, config);
+  std::vector<double> shared_planes(static_cast<size_t>(ids) * 7u, 0.0);
+  std::vector<std::thread> pool;
+  std::atomic<int> next{0};
+  for (int t = 0; t < 4; ++t) {
+    pool.emplace_back([&]() {
+      while (true) {
+        const int i = next.fetch_add(1);
+        if (i >= ids) break;
+        query(shared, i * stride, &shared_planes[static_cast<size_t>(i) * 7u]);
+      }
+    });
+  }
+  for (std::thread& thread : pool) thread.join();
+  CHECK(shared.numPlanesComputed() == ids);
+  CHECK(shared.numPlanesValid() == serial.numPlanesValid());
+  for (size_t i = 0; i < serial_planes.size(); ++i) {
+    CHECK(serial_planes[i] == shared_planes[i]);
+  }
+  // Repeating the concurrent run on the warm cache must not change anything.
+  std::fill(shared_planes.begin(), shared_planes.end(), 0.0);
+  next.store(0);
+  pool.clear();
+  for (int t = 0; t < 4; ++t) {
+    pool.emplace_back([&]() {
+      while (true) {
+        const int i = next.fetch_add(1);
+        if (i >= ids) break;
+        query(shared, i * stride, &shared_planes[static_cast<size_t>(i) * 7u]);
+      }
+    });
+  }
+  for (std::thread& thread : pool) thread.join();
+  for (size_t i = 0; i < serial_planes.size(); ++i) {
+    CHECK(serial_planes[i] == shared_planes[i]);
+  }
+  CHECK(shared.numPlanesValid() == serial.numPlanesValid());
+}
+
+TEST(repeated_alignment_is_bit_identical_with_all_workers) {
+  // Regression for the two shared-state defects the scan-to-map split exposed:
+  // the lazily fitted k-NN plane cache and the lazily built voxel query index
+  // were both written from several worker threads at once. On the corridor (a
+  // sparse, degenerate scene) that made the returned pose depend on the thread
+  // timing, i.e. the same call returned different answers run to run.
+  const scene::Scene scene = scene::makeCorridorScene(4);
+  const scene::ScanPair pair = makePair(scene, 1);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig config;  // max_threads = 0: every core takes part
+  const Eigen::Isometry3d guess = shiftedGuess(pair.T_target_source, 0.5);
+  const bievr::PipelineResult a = bievr::align(target, &ti, source, &si, guess, config);
+  const bievr::PipelineResult b = bievr::align(target, &ti, source, &si, guess, config);
+  checkIdenticalResults(a, b);
+  CHECK(a.num_point_planes == b.num_point_planes);
 }
 
 }  // namespace

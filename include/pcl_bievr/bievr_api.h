@@ -107,6 +107,34 @@ class Registration {
   const PipelineConfig& getConfig() const { return config_; }
   PipelineConfig& getConfig() { return config_; }
 
+  // ------------------------------------------------------- scan-to-map reuse
+  /// Builds the target side of the pipeline once (pyramid, cylinders, k-NN plane
+  /// index, metric index) and keeps it for the following alignToPreparedTarget()
+  /// calls. That is the scan-to-map case: a SLAM submap stays the reference while
+  /// consecutive scans are registered into it, so ~25 % of the per-frame work
+  /// (the map build) does not have to be repeated.
+  ///
+  /// Rebuilds only when needed: the cache key is the target cloud, its
+  /// intensities and the *map-affecting* settings (voxel size, level cascade,
+  /// map integrator, cylinder/plane models). Per-frame settings (weights,
+  /// iteration counts, source sampling, validation gates) can be changed between
+  /// frames without invalidating anything.
+  void prepareTarget();
+  /// True when a prepared map matching the current target and settings exists.
+  bool hasPreparedTarget() const;
+  /// Registers against the prepared target, building or refreshing it first if
+  /// the target or a map-affecting setting changed. The result is bit-identical
+  /// to align() on the same inputs. Returns the same value as
+  /// isAlignmentValid().
+  bool alignToPreparedTarget(const Isometry3d& initial_guess);
+  bool alignToPreparedTarget() { return alignToPreparedTarget(Isometry3d::Identity()); }
+  /// How many times the target side has been built (1 = the map was reused for
+  /// every frame after the first). A growing count means the target or a
+  /// map-affecting setting keeps changing, i.e. the cache is not helping.
+  int getPreparedMapBuilds() const { return prepared_builds_; }
+  /// The prepared target (empty before the first prepareTarget()).
+  const PreparedMap& getPreparedMap() const { return prepared_; }
+
   // ---------------------------------------------------------------- alignment
   /// Registers the source against the target, starting from the identity.
   bool align() { return align(Isometry3d::Identity()); }
@@ -148,6 +176,9 @@ class Registration {
   const std::vector<double>* source_intensity_ = nullptr;
   PipelineConfig config_;
   PipelineResult result_;
+  PreparedMap prepared_;
+  std::uint64_t prepared_signature_ = 0;
+  int prepared_builds_ = 0;
 };
 
 /// One-shot convenience wrapper (see Registration); geometry only.

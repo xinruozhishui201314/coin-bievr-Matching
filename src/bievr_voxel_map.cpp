@@ -649,6 +649,11 @@ void VoxelMap::buildNeighborIndex() const {
   neighbors_ = std::move(index);
 }
 
+void VoxelMap::buildQueryIndexes() const {
+  if (!query_) buildQueryIndex();
+  if (!neighbors_) buildNeighborIndex();
+}
+
 const VoxelMap::NeighborIndex& VoxelMap::neighborIndex() const {
   if (!neighbors_) buildNeighborIndex();
   return *neighbors_;

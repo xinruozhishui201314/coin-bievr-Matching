@@ -237,6 +237,17 @@ class VoxelMap {
   /// that result, with a single probe instead of up to eight.
   const Voxel* resolveFast(const Vector3d& point) const;
 
+  /// Builds the two query accelerators up front instead of on the first lookup.
+  ///
+  /// They are built lazily, which is fine for a map that is queried by one
+  /// thread - but the solver queries a map from all of its workers in the very
+  /// first iteration, so two threads could build (or read) a half-built index at
+  /// once. That is a data race, and on a sparse scene (where most points fall
+  /// back to the nearest observed voxel) it was visible as a *pose* that changed
+  /// from run to run. Call this once after the last integrate(), before the map
+  /// is shared.
+  void buildQueryIndexes() const;
+
   /// Number of allocated voxels (observed or not) and of observed ones.
   size_t numVoxels() const { return entries_.size(); }
   size_t numObservedVoxels() const { return num_observed_; }

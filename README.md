@@ -55,6 +55,11 @@ reg.align(prior);                   // Eigen::Isometry3d
 * **No IMU, no de-distortion, no ROS.** The input clouds are assumed already
   de-distorted; unobservable directions are handled by eigen-projection of the
   normal equations instead of an inertial prior.
+* **Scan-to-map reuse** for the SLAM case: the whole target side (pyramid,
+  cylinders, k-NN planes, metric index) is built once by `bievr::prepareMap()`
+  and every following frame is registered against it with `registerToMap()` -
+  bit-identical results, 1.2-2.1x per frame on the accurate preset and
+  1.9-4.0x on the realtime preset (`docs/REVIEW.md` 16).
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.
