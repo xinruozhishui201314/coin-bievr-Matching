@@ -282,6 +282,62 @@ TEST(voxel_map_rejects_collinear_patches) {
   CHECK(planar == 0);
 }
 
+TEST(bump_smoothing_matches_the_direct_masked_convolution) {
+  // Every voxel image is smoothed with a masked, normalised Gaussian. The
+  // implementation runs that as two separable 1-D passes (the 2-D kernel is a
+  // product of the 1-D kernel with itself, so the masked mean factorises);
+  // this test re-derives every pixel with the direct 2-D sum and pins that the
+  // two agree, for radius 1/2/3 and for a repeated (incremental) update.
+  const scene::Scene street = scene::makeBuildingScene(2, 50.0);
+  const scene::ScanPair pair = makePair(street, 2);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  for (const int radius : {1, 2, 3}) {
+    bievr::VoxelMapConfig config;
+    config.voxel_size = 0.5;
+    config.pixel_size = 0.05;
+    config.smooth_radius = radius;
+    config.use_intensity = false;  // the intensity image uses the same operator
+    config.max_threads = 1;
+    bievr::VoxelMap map(config);
+    map.integrate(target);
+    const Eigen::MatrixXf kernel =
+        bievr::buildGaussianKernel(radius, bievr::sigmaFromRadius(radius));
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass == 1) map.integrate(target);  // incremental path: all pixels rewritten
+      int compared = 0;
+      double max_error = 0.0;
+      map.forEachObservedVoxel([&](uint64_t, const bievr::Voxel& voxel) {
+        const int rows = static_cast<int>(voxel.bump_img.rows());
+        const int cols = static_cast<int>(voxel.bump_img.cols());
+        for (int i = 0; i < rows; ++i) {
+          for (int j = 0; j < cols; ++j) {
+            double num = 0.0;
+            double den = 0.0;
+            for (int ky = -radius; ky <= radius; ++ky) {
+              const int yy = i + ky;
+              if (yy < 0 || yy >= rows) continue;
+              for (int kx = -radius; kx <= radius; ++kx) {
+                const int xx = j + kx;
+                if (xx < 0 || xx >= cols) continue;
+                if (voxel.weights(yy, xx) <= 0.0f) continue;  // validity gate
+                const double w = kernel(ky + radius, kx + radius);
+                num += static_cast<double>(voxel.bump_img(yy, xx)) * w;
+                den += w;
+              }
+            }
+            const double expected = (den > 0.0) ? num / den : 0.0;
+            max_error = std::max(max_error,
+                                 std::abs(expected - static_cast<double>(voxel.bump_smoothed(i, j))));
+            ++compared;
+          }
+        }
+      });
+      CHECK(compared > 5000);
+      CHECK(max_error < 1e-5);  // float round-off only (~1e-8 measured)
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Jacobian
 // ---------------------------------------------------------------------------
