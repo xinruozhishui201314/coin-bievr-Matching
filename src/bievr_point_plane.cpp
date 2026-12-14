@@ -79,56 +79,83 @@ void PointPlaneIndex::build(const Matrix3X& points, const PointPlaneConfig& conf
   const size_t n = static_cast<size_t>(points_.cols());
   centroid_.assign(n, Vector3d::Zero());
   normal_.assign(n, Vector3d::UnitZ());
-  state_.assign(n, 0);
-  valid_count_ = 0;
+  state_ = std::make_unique<std::atomic<uint8_t>[]>(n);
+  state_size_ = n;
+  for (size_t i = 0; i < n; ++i) state_[i].store(kUnresolved, std::memory_order_relaxed);
+  valid_count_.store(0, std::memory_order_relaxed);
 }
 
 bool PointPlaneIndex::planeOf(int64_t id, Vector3d* centroid, Vector3d* normal) const {
-  if (id < 0 || static_cast<size_t>(id) >= state_.size()) return false;
+  if (id < 0 || static_cast<size_t>(id) >= state_size_) return false;
   const size_t idx = static_cast<size_t>(id);
-  if (state_[idx] == 0) {
-    // Total-least-squares plane through the k nearest target points of this
-    // target point. Computed once, cached forever (the target does not move).
-    const int64_t cap = 32;
-    int64_t ids[cap];
-    double sq[cap];
-    const int k = std::max(3, std::min<int>(config_.k, cap));
-    const size_t found = tree_.nearestK(points_.col(id), k, config_.max_radius, ids, sq);
-    state_[idx] = 2;  // rejected unless the fit below succeeds
-    if (static_cast<int>(found) >= std::max(3, config_.min_neighbors)) {
-      Vector3d mean = Vector3d::Zero();
-      for (size_t i = 0; i < found; ++i) mean += points_.col(ids[i]);
-      mean /= static_cast<double>(found);
-      Matrix3d cov = Matrix3d::Zero();
-      for (size_t i = 0; i < found; ++i) {
-        const Vector3d d = points_.col(ids[i]) - mean;
-        cov.noalias() += d * d.transpose();
+  uint8_t state = state_[idx].load(std::memory_order_acquire);
+  if (state == kUnresolved) {
+    // Claim the slot; the loser of the race waits for the winner instead of
+    // fitting the same neighbourhood twice. A fit is a few microseconds, so a
+    // short spin beats a lock (this path runs once per index point ever).
+    uint8_t expected = kUnresolved;
+    if (state_[idx].compare_exchange_strong(expected, kComputing, std::memory_order_acq_rel)) {
+      Vector3d fitted_centroid = Vector3d::Zero();
+      Vector3d fitted_normal = Vector3d::UnitZ();
+      const bool ok = fitPlane(id, &fitted_centroid, &fitted_normal);
+      if (ok) {
+        centroid_[idx] = fitted_centroid;
+        normal_[idx] = fitted_normal;
       }
-      cov /= static_cast<double>(found);
-      Eigen::SelfAdjointEigenSolver<Matrix3d> eig(cov);
-      if (eig.info() == Eigen::Success) {
-        const Vector3d values = eig.eigenvalues();
-        const double l0 = std::max(0.0, values(0));
-        const double l2 = std::max(1e-12, values(2));
-        // Same planarity criterion as the voxel map: the smallest eigenvalue is
-        // small *relative to the largest*. A 1-D neighbourhood (scan ring, trunk)
-        // fails this test and is left to the unstructured fallback.
-        const double thickness = std::sqrt(l0);
-        const double extent = std::sqrt(std::max(0.0, values(1)) / l2);
-        if (std::sqrt(l0 / l2) <= config_.max_planarity && l2 > 1e-8 &&
-            extent >= config_.min_extent_ratio &&
-            (config_.max_thickness <= 0.0 || thickness <= config_.max_thickness)) {
-          centroid_[idx] = mean;
-          normal_[idx] = eig.eigenvectors().col(0).normalized();
-          state_[idx] = 1;
-          ++valid_count_;
-        }
-      }
+      state = ok ? kValid : kRejected;
+      // Publish the payload before the state: a reader that sees kValid has
+      // already seen the plane (release/acquire pair).
+      state_[idx].store(state, std::memory_order_release);
+      if (ok) valid_count_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      state = expected;  // lost the race: someone else is fitting this slot
     }
   }
-  if (state_[idx] != 1) return false;
+  // A slot that is being fitted must be *waited for*, never reported as "no
+  // plane": the query is part of a per-point decision, so answering differently
+  // depending on the schedule makes the estimate depend on the thread timing.
+  while (state == kComputing) state = state_[idx].load(std::memory_order_acquire);
+  if (state != kValid) return false;
   *centroid = centroid_[idx];
   *normal = normal_[idx];
+  return true;
+}
+
+bool PointPlaneIndex::fitPlane(int64_t id, Vector3d* centroid, Vector3d* normal) const {
+  // Total-least-squares plane through the k nearest target points of this
+  // target point: the centroid and the normal of the smallest eigenvector.
+  const int64_t cap = 32;
+  int64_t ids[cap];
+  double sq[cap];
+  const int k = std::max(3, std::min<int>(config_.k, cap));
+  const size_t found = tree_.nearestK(points_.col(id), k, config_.max_radius, ids, sq);
+  if (static_cast<int>(found) < std::max(3, config_.min_neighbors)) return false;
+  Vector3d mean = Vector3d::Zero();
+  for (size_t i = 0; i < found; ++i) mean += points_.col(ids[i]);
+  mean /= static_cast<double>(found);
+  Matrix3d cov = Matrix3d::Zero();
+  for (size_t i = 0; i < found; ++i) {
+    const Vector3d d = points_.col(ids[i]) - mean;
+    cov.noalias() += d * d.transpose();
+  }
+  cov /= static_cast<double>(found);
+  Eigen::SelfAdjointEigenSolver<Matrix3d> eig(cov);
+  if (eig.info() != Eigen::Success) return false;
+  const Vector3d values = eig.eigenvalues();
+  const double l0 = std::max(0.0, values(0));
+  const double l2 = std::max(1e-12, values(2));
+  // Same planarity criterion as the voxel map: the smallest eigenvalue is small
+  // *relative to the largest*. A 1-D neighbourhood (scan ring, trunk) fails this
+  // test and is left to the unstructured fallback.
+  const double thickness = std::sqrt(l0);
+  const double extent = std::sqrt(std::max(0.0, values(1)) / l2);
+  if (std::sqrt(l0 / l2) > config_.max_planarity || l2 <= 1e-8 ||
+      extent < config_.min_extent_ratio ||
+      (config_.max_thickness > 0.0 && thickness > config_.max_thickness)) {
+    return false;
+  }
+  *centroid = mean;
+  *normal = eig.eigenvectors().col(0).normalized();
   return true;
 }
 
@@ -142,12 +169,14 @@ bool PointPlaneIndex::planeAt(const Vector3d& p, Vector3d* centroid, Vector3d* n
 
 int PointPlaneIndex::numPlanesComputed() const {
   int n = 0;
-  for (const uint8_t s : state_) {
-    if (s != 0) ++n;
+  for (size_t i = 0; i < state_size_; ++i) {
+    if (state_[i].load(std::memory_order_relaxed) != kUnresolved) ++n;
   }
   return n;
 }
 
-int PointPlaneIndex::numPlanesValid() const { return valid_count_; }
+int PointPlaneIndex::numPlanesValid() const {
+  return valid_count_.load(std::memory_order_relaxed);
+}
 
 }  // namespace bievr

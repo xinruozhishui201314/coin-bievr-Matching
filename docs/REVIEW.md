@@ -1882,3 +1882,181 @@ iterations) but positive in accuracy on the park bench (3.15 -> 2.46 mm), and th
    arbitrary and the mm-level table has an irreducible spread.
 3. **Coarse-level hypothesis ranking** (~300 ms): still untried; 15.1 says it must
    be validated on 3+ seeds and that its ranking ties will be just as arbitrary.
+
+## 16. Round 14: scan-to-map reuse, and the two races it uncovered
+
+Rounds 12-13 left one item on the list that does not trade accuracy for speed at
+all: **the target side of the pipeline does not depend on the source cloud, so a
+stream of scans matched into one submap (`scan -> map`, the normal SLAM
+front end) should not rebuild the map for every scan.** This round does that, and
+it ends with the per-frame cost cut by more than half on the realtime preset -
+with the results bit-identical to the single-shot path, and with two pre-existing
+data races found and fixed on the way.
+
+### 16.1 The split
+
+`align()` used to be one 680-line function in which target-only work and per-frame
+work were interleaved. It is now
+
+```
+align() == registerToMap( prepareMap( target, target_intensity, config ),
+                          source, source_intensity, initial_guess, config )
+```
+
+with the single-shot entry point *expressed through* the two-step one, so the two
+are identical by construction rather than by careful duplication. `align()` adds
+the two timings together and reports the whole wall clock, as before.
+
+| target-only (now `prepareMap()`, once per map) | per-frame (now `registerToMap()`) |
+|---|---|
+| target intensity validation + robust normalisation | source intensity validation + normalisation |
+| level count clamped to the target extent | per-level source thinning (`source_leaf_scale`, `max_source_points`) |
+| pyramid of voxel maps (+ their query indexes) | source-side cylinder extraction |
+| cylinder extraction (full-resolution target) | 3D-3D cylinder association at the initial guess |
+| k-NN plane index | hypothesis sweep, refinement, winner polish |
+| fitness-metric index (thinning + k-d tree) | metrics, degeneracy analysis, assembly |
+
+`PreparedMap` is an immutable handle (`numLevels()`, `config()` = the expanded
+settings baked into the maps, `buildTiming()`, `signature()`); `registerToMap()` is
+`const` and safe from several threads. Anything that scales with the pyramid
+(level voxel/pixel/loss-delta, the plane term's voxel gate) is taken from the
+*handle*, not from the per-frame config, so a caller cannot mix a 0.25 m map with
+0.5 m solver gates. Per-frame knobs (weights, iteration counts, source sampling,
+validation gates) come from the per-frame config, which is what makes "change the
+iteration budget between frames" free.
+
+`bievr::Registration` gains `prepareTarget()` / `alignToPreparedTarget()` /
+`hasPreparedTarget()` / `getPreparedMapBuilds()`. Its cache key is
+`preparedMapSignature()`: FNV-1a over the target points, the target intensities and
+the *map-affecting* settings only (a ~2 ms pass over the cloud). A frame that
+changes `max_iterations` reuses; a frame whose submap grew a point, or whose voxel
+size changed, rebuilds - and `getPreparedMapBuilds()` makes that visible instead of
+silently mixing settings.
+
+### 16.2 Correctness: bit-identical, not "close"
+
+The refactor was verified before it was measured, against the round-13 binary:
+
+* a dump of **every** non-timing field of `PipelineResult` (pose to 17 digits,
+  costs, iteration counts, effective/plane/cylinder counters, hypothesis costs,
+  every `LevelReport`) over 10 configurations (default, `kBalanced`, `kRealtime`,
+  unexpanded preset, 4-level 0.4 m pyramid, yaw/translation search, cylinders +
+  planes, park/street/multi/industrial/corridor, 1- and 2-scan targets) x 5
+  intensity variants (both, neither, target only, source only, wrong-size source
+  vector) x 2 initial guesses = **100 full pipeline runs**;
+* old binary (`max_threads = 1`) vs new binary (default threads): **0 differing
+  fields**. New binary against itself, two processes: **0**.
+
+The 42-cell 3-seed preset table was also re-measured end to end (16.5).
+
+### 16.3 The two races this exposed, and the one it introduced
+
+Sharing a map between frames forces it to be genuinely read-only, and that is
+where the old code was not:
+
+1. **`PointPlaneIndex` lazy cache was a data race.** `planeOf()` fitted a plane on
+   first use and wrote `state_`, `centroid_`, `normal_` and a plain-int counter -
+   from *all* solver workers at once. Worse than a lost update: the old code set
+   `state_ = 2` ("rejected unless the fit succeeds") *before* fitting, so a
+   concurrent reader could be told "no plane" for a slot that was valid, i.e. a
+   per-point decision that depended on the thread timing. Symptom: the corridor
+   scene returned a different pose on repeated identical calls (measured:
+   `num_point_planes` 3271/3274/3279 and `final_cost` in the 4th digit across four
+   calls of one process). The cache is now claimed with `compare_exchange`
+   (0 -> 1 -> 2/3), published with release/acquire, counters are atomic, and a
+   slot that is *being* fitted is waited for instead of being reported as "no
+   plane". Cost: one relaxed load per query, unmeasurable.
+2. **`VoxelMap`'s query indexes were built lazily on first lookup**, again from
+   every worker in the first solver iteration (two threads could build, or read, a
+   half-built index). `buildQueryIndexes()` is now called inside the per-level
+   build step, i.e. before the map is shared.
+3. The first version of (1) had its own bug: the *initial* load could observe
+   `kComputing` and fall through to "no plane" without waiting. That is what the
+   trace comparison against the raw solver caught (identical entry pose, different
+   entry cost, one point taking a different branch).
+
+None of this changes any result: the two scenes that were nondeterministic are now
+reproducible, and the 100-run dump above shows no field moved.
+
+### 16.4 Per-frame budget, 3 seeds, median of 3
+
+Accurate preset (default), one 128x1024 scan per frame, target = 1- or 5-scan
+submap, 3 seeds, median of 3 runs each, "prepare" = the one-off build:
+
+| scene | scans | one-shot ms | prepare ms | frame ms | speedup | same pose |
+|---|---|---|---|---|---|---|
+| park | 1 | 1334 | 246 | 1138 | 1.17x | 3/3 |
+| park | 5 | 2747 | 904 | 1675 | 1.64x | 3/3 |
+| street | 1 | 1607 | 282 | 1241 | 1.29x | 3/3 |
+| street | 5 | 2387 | 888 | 1404 | 1.70x | 3/3 |
+| multi | 1 | 1677 | 265 | 1355 | 1.24x | 3/3 |
+| multi | 5 | 2295 | 958 | 1274 | 1.80x | 3/3 |
+| industrial | 1 | 786 | 205 | 583 | 1.35x | 3/3 |
+| industrial | 5 | 1548 | 730 | 795 | 1.95x | 3/3 |
+| grove | 1 | 1587 | 337 | 1235 | 1.28x | 3/3 |
+| grove | 5 | 3175 | 1083 | 2046 | 1.55x | 3/3 |
+| corridor | 1 | 1212 | 244 | 883 | 1.37x | 3/3 |
+| corridor | 5 | 1748 | 853 | 835 | 2.09x | 3/3 |
+
+Realtime preset - the budget a front end actually lives in:
+
+| scene | scans | one-shot ms | prepare ms | frame ms | speedup |
+|---|---|---|---|---|---|
+| park | 1 | 303 | 111 | 159 | 1.91x |
+| park | 5 | 624 | 404 | 163 | 3.83x |
+| street | 1 | 325 | 155 | 155 | 2.10x |
+| street | 5 | 616 | 423 | 155 | 3.96x |
+| industrial | 1 | 224 | 104 | 108 | 2.07x |
+| industrial | 5 | 458 | 289 | 141 | 3.24x |
+| grove | 1 | 379 | 181 | 165 | 2.30x |
+| grove | 5 | 959 | 622 | 242 | 3.96x |
+
+Every cell reports `3/3` identical poses (bitwise, including the cost and the
+iteration count), so this is the same estimator with a different distribution of
+work, not a cheaper one.
+
+Two readings matter:
+
+* **The floor of the per-frame cost is the refinement, not the map.** On the park
+  realtime cell the frame stops at ~160 ms however big the submap is (the 5-scan
+  map costs 404 ms to build and saves 461 ms per frame), i.e. the remaining cost is
+  the solver, which round 12-13 could not cut.
+* **Reuse pays for itself on the second frame, everywhere.** Break-even is
+  `prepare / (one-shot - frame)`: 1.3 frames on park/1 accurate, 0.8 on park/5,
+  0.9 on park/5 realtime. A 10-frame stream therefore runs at 1.5x (park/5
+  accurate: 27.5 s -> 17.6 s) or 3.1x (park/5 realtime: 6.2 s -> 2.0 s) of the
+  single-shot throughput.
+
+### 16.5 Verification
+
+* **Default path unchanged**: the 3-seed preset table reproduces round 13
+  **cell for cell** on all 42 rows (18 accurate/balanced/realtime cells x ok counts
+  and correspondence), including the degenerate corridor/openfield rows
+  (30.62 / 121.63 / 223.44 / 192.47 mm).
+* **48 tests / 30 955 checks green** (round 13: 41 / 8 684). The seven new tests
+  pin: bit-equality of `registerToMap(prepareMap(...))` against `align()` on two
+  scenes; three frames sharing one map (pose equality, and the plane-count
+  diagnostic allowed to grow); the degenerate inputs (empty target, empty source,
+  missing / wrong-size / all-unknown intensity, a target without an intensity
+  channel, the level clamp on a 1 m target); the signature policy (15
+  map-affecting settings change it, 11 per-frame settings do not, a 1e-6 target
+  perturbation and an intensity edit do); the `Registration` facade (rebuild counts
+  1 -> 1 -> 2 -> 3 across a per-frame edit, a voxel-size edit and a grown target);
+  the plane cache under 4 threads (21 005 checks against the serial result); and
+  repeated `align()` on the corridor with all workers (the race regression).
+* The suite's own `timing_reports_the_stages` still holds: `align()` reports
+  `map_build_ms` + `cylinders_ms` + `point_planes_ms` + `metrics_ms` summed over
+  both halves, and `registerToMap()` reports 0 for the three map-side stages (its
+  `elapsed_ms` is the per-frame half only - `PreparedMap::buildTiming()` carries
+  the rest).
+
+### 16.6 What is left
+
+1. **Coarse-level hypothesis ranking** (~300 ms of the refinement budget on the
+   sweep path) is now the only untouched budget item - and the per-frame cost in
+   16.4 is made of exactly that refinement.
+2. **A strictly better objective** for the tie problem of 15.1; nothing in this
+   round changed it (and the 42-cell table shows how sharp it still is).
+3. **A prepared map as a serialised object** (build once per submap, ship it to a
+   matcher thread): the handle is already self-contained except for the two Eigen
+   matrices it points its indexes into.
