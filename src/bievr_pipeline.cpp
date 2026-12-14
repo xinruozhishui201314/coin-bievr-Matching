@@ -24,6 +24,7 @@ void PipelineConfig::expandPreset() {
     compute_fitness_metrics = false;
     smooth_radius = 1;
     target_thin_leaf = voxel_size * 0.4;
+    polish_winner_only = true;  // measured: -15 % refinement, +/-0.5 mm per scene
   } else if (preset == PipelinePreset::kRealtime) {
     num_levels = 3;
     max_source_points = 6000;
@@ -35,6 +36,7 @@ void PipelineConfig::expandPreset() {
     compute_fitness_metrics = false;
     smooth_radius = 1;
     target_thin_leaf = voxel_size * 0.4;
+    polish_winner_only = true;  // measured: -15 % refinement, +/-0.5 mm per scene
     // The k-NN plane and cylinder terms stay ON: dropping them to save ~25 ms
     // pushed the street facade scene 19.6 mm off (a valid-looking local minimum),
     // they are the difference between 2.6 mm and a wrong answer.
@@ -432,7 +434,91 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       std::min(std::max(0, config.search_score_level < 0 ? 1 : config.search_score_level), coarse);
   const Level& coarse_level = *levels[static_cast<size_t>(coarse)];
 
-  const auto refine = [&](const Isometry3d& start) {
+  // The tight polish: one more solve on the finest level with a tighter robust
+  // threshold, applied to the *winning* hypothesis only (docs/REVIEW.md 15).
+  //
+  // The pyramid's own cost - the same threshold for every hypothesis - is what
+  // ranks candidates, so the polish no longer has to run on candidates that lose:
+  // three refinements used to pay for three polishes, and two of them were thrown
+  // away. The reported pose, cost and level-0 report are still those of the
+  // polished solve, because the polish runs before the result is assembled.
+  const auto polishInPlace = [&](Isometry3d& T, Refined& out, bool inside_refine) {
+    if (config.polish_loss_delta <= 0.0 || num_levels <= 0) return;
+    const auto polish_start = clock_now();
+    Level& fine = *levels[0];
+    if (fine.source.cols() == 0 || !out.last.valid) return;
+    // The pyramid's basin is already established, so a 5-10x tighter delta can
+    // only move the pose *inside* the correct minimum - which is where the last
+    // 1-2 mm live. Candidate ranking happens before this, on the pyramid's own
+    // threshold for every hypothesis, so the comparison never mixes thresholds.
+
+    SolverConfig polish_cfg = make_solver_config(fine, 0, config.polish_iterations);
+    polish_cfg.huber_delta = config.polish_loss_delta;
+    polish_cfg.huber_delta_intensity = config.polish_loss_delta;
+    std::vector<const VoxelMap*> cascade{&fine.map};
+    Solver polish(cascade, std::vector<const VoxelMap*>(), fine.source,
+                  use_intensity ? &fine.intensity : nullptr, polish_cfg);
+    attach_terms(polish);
+    // The biased cylinder residual is kept out of the tight polish (see
+    // PipelineConfig::cylinder_in_polish); the k-NN plane belongs there.
+    if (!config.cylinder_in_polish) polish.setCylinders(nullptr);
+    SourceCylinderBinding polish_binding;
+    if (source_cylinder_ptr != nullptr && !cylinders.empty()) {
+      polish_binding = bindSourceCylinders(fine.source, source_cylinders, cylinders, T,
+                                           config.cylinder_binding);
+    }
+    polish.setSourceCylinders(source_cylinder_ptr,
+                              source_cylinder_ptr != nullptr ? &polish_binding : nullptr);
+    const Isometry3d T_before = T;
+    const LevelReport before = out.reports[0];
+    const SolverResult base_result = out.last;
+    polish.align(T);
+    const SolverResult polished = polish.result();
+    bool accept = polished.valid;
+    double reported_cost = polished.final_cost;
+    if (config.polish_guard) {
+      Solver baseline(cascade, std::vector<const VoxelMap*>(), fine.source,
+                      use_intensity ? &fine.intensity : nullptr,
+                      make_solver_config(fine, 0, 1));
+      attach_terms(baseline);
+      const double cost_before = baseline.evaluateCost(T_before);
+      const double cost_after = baseline.evaluateCost(T);
+      accept = accept && (cost_after <= cost_before + 1e-9);
+      reported_cost = accept ? cost_after : cost_before;
+    }
+    if (accept) {
+      out.last = polished;
+      out.last.final_cost = reported_cost;
+      // Diagnostics follow the *number of points the model reached*, so keep
+      // the pyramid's counts when the polish runs without that term.
+      out.last.point_plane_points =
+          std::max(polished.point_plane_points, base_result.point_plane_points);
+      out.last.relative_cylinder_points =
+          std::max(polished.relative_cylinder_points, base_result.relative_cylinder_points);
+      LevelReport report = before;
+      report.loss_delta = config.polish_loss_delta;
+      report.iterations = before.iterations + polished.iterations;
+      report.converged = polished.converged;
+      report.valid = polished.valid;
+      report.initial_cost = polished.initial_cost;
+      report.final_cost = reported_cost;
+      report.correspondence_ratio = polished.correspondence_ratio;
+      report.effective_points = polished.effective_points;
+      out.reports[0] = report;
+    } else {
+      T = T_before;
+      out.last = base_result;
+      out.last.final_cost = reported_cost;
+      out.reports[0].final_cost = reported_cost;
+    }
+    // `refine_ms` covers the polish when it runs inside a refinement; for the
+    // winner-only polish (`polish_winner_only`) it is outside one, so add it here
+    // whenever the caller does not already account for it.
+    timing.polish_ms += ms_since(polish_start);
+    if (!inside_refine) timing.refine_ms += ms_since(polish_start);
+  };
+
+  const auto refine = [&](const Isometry3d& start, bool do_polish) {
     const auto refine_start = clock_now();
     Refined out;
     Isometry3d T = start;
@@ -490,78 +576,10 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       report.effective_points = out.last.effective_points;
       out.reports[static_cast<size_t>(l)] = report;
     }
-    // Polish: one more solve on the finest level with a tighter robust
-    // threshold. The pyramid's basin is already established, so a 5-10x tighter
-    // delta can only move the pose inside the correct minimum - which is where
-    // the last 1-2 mm live. The *reported* cost always stays on the pyramid's own
-    // threshold, because that is the quantity `better()` ranks hypotheses by;
-    // mixing thresholds in that comparison silently picks the wrong candidate.
-    const auto polish_start = clock_now();
-    if (config.polish_loss_delta > 0.0 && num_levels > 0) {
-      Level& fine = *levels[0];
-      if (fine.source.cols() > 0 && out.last.valid) {
-        SolverConfig polish_cfg = make_solver_config(fine, 0, config.polish_iterations);
-        polish_cfg.huber_delta = config.polish_loss_delta;
-        polish_cfg.huber_delta_intensity = config.polish_loss_delta;
-        std::vector<const VoxelMap*> cascade{&fine.map};
-        Solver polish(cascade, std::vector<const VoxelMap*>(), fine.source,
-                      use_intensity ? &fine.intensity : nullptr, polish_cfg);
-        attach_terms(polish);
-        // The biased cylinder residual is kept out of the tight polish (see
-        // PipelineConfig::cylinder_in_polish); the k-NN plane belongs there.
-        if (!config.cylinder_in_polish) polish.setCylinders(nullptr);
-        SourceCylinderBinding polish_binding;
-        if (source_cylinder_ptr != nullptr && !cylinders.empty()) {
-          polish_binding = bindSourceCylinders(fine.source, source_cylinders, cylinders, T,
-                                               config.cylinder_binding);
-        }
-        polish.setSourceCylinders(source_cylinder_ptr,
-                                  source_cylinder_ptr != nullptr ? &polish_binding : nullptr);
-        const Isometry3d T_before = T;
-        const LevelReport before = out.reports[0];
-        const SolverResult base_result = out.last;
-        polish.align(T);
-        const SolverResult polished = polish.result();
-        bool accept = polished.valid;
-        double reported_cost = polished.final_cost;
-        if (config.polish_guard) {
-          Solver baseline(cascade, std::vector<const VoxelMap*>(), fine.source,
-                          use_intensity ? &fine.intensity : nullptr,
-                          make_solver_config(fine, 0, 1));
-          attach_terms(baseline);
-          const double cost_before = baseline.evaluateCost(T_before);
-          const double cost_after = baseline.evaluateCost(T);
-          accept = accept && (cost_after <= cost_before + 1e-9);
-          reported_cost = accept ? cost_after : cost_before;
-        }
-        if (accept) {
-          out.last = polished;
-          out.last.final_cost = reported_cost;
-          // Diagnostics follow the *number of points the model reached*, so keep
-          // the pyramid's counts when the polish runs without that term.
-          out.last.point_plane_points =
-              std::max(polished.point_plane_points, base_result.point_plane_points);
-          out.last.relative_cylinder_points =
-              std::max(polished.relative_cylinder_points, base_result.relative_cylinder_points);
-          LevelReport report = before;
-          report.loss_delta = config.polish_loss_delta;
-          report.iterations = before.iterations + polished.iterations;
-          report.converged = polished.converged;
-          report.valid = polished.valid;
-          report.initial_cost = polished.initial_cost;
-          report.final_cost = reported_cost;
-          report.correspondence_ratio = polished.correspondence_ratio;
-          report.effective_points = polished.effective_points;
-          out.reports[0] = report;
-        } else {
-          T = T_before;
-          out.last = base_result;
-          out.last.final_cost = reported_cost;
-          out.reports[0].final_cost = reported_cost;
-        }
-      }
-    }
-    timing.polish_ms += ms_since(polish_start);
+    // The tight polish works on the pyramid's pose and on `out` (last result and
+    // level-0 report) in place; the pose is published afterwards, exactly as when
+    // this block lived inline here.
+    if (do_polish) polishInPlace(T, out, /*inside_refine=*/true);
     out.pose = T;
     timing.refine_ms += ms_since(refine_start);
     return out;
@@ -575,7 +593,11 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   };
 
   // Phase 0: the direct solve from the caller's initial guess.
-  Refined best = refine(initial_guess);
+  // When `polish_winner_only` is off (the default) every refinement carries its
+  // own tight polish, exactly as before; when it is on, candidates are ranked on
+  // the pyramid cost and only the winner is polished.
+  const bool polish_in_refine = !config.polish_winner_only;
+  Refined best = refine(initial_guess, polish_in_refine);
   timing.num_refinements = 1;
   int used_hypotheses = 1;
   int best_hypothesis = 0;
@@ -643,7 +665,7 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       for (size_t rank = 0; rank < refine_count; ++rank) {
         const size_t k = order[rank];
         const auto candidate_start = clock_now();
-        Refined candidate = refine(candidates[k]);
+        Refined candidate = refine(candidates[k], polish_in_refine);
         timing.sweep_ms += ms_since(candidate_start);
         hypothesis_costs.push_back(candidate_costs[k]);
         ++used_hypotheses;
@@ -659,6 +681,10 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
       }
     }
   }
+
+  // The winning hypothesis is polished once, at the tight threshold (only in
+  // `polish_winner_only` mode - otherwise each refinement already did it).
+  if (config.polish_winner_only) polishInPlace(best.pose, best, /*inside_refine=*/false);
 
   // ------------------------------------------------------------- assemble
   const Isometry3d& best_pose = best.pose;
