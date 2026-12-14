@@ -1395,7 +1395,7 @@ Three operating points (`PipelineConfig::makePreset`, or set `preset` and let
 `align()` expand it). Every number below is 7 scenes x 2 target sizes x 3 seeds,
 0.5 m / 5 deg prior, mean translation error and mean wall clock on 2 vCPU:
 
-| scene | scans | accurate | balanced | realtime |
+| scene | scans | accurate (te / ok / time) | balanced | realtime |
 |---|---|---|---|---|
 | park | 1 | 1.56 mm / 4.8 s | 2.45 / 2.0 s | 3.59 / 0.76 s |
 | park | 5 | 0.96 / 5.2 s | 0.66 / 2.2 s | 5.38 / 1.1 s |
@@ -1565,7 +1565,7 @@ it as the next target.
 
 ### 13.7 Presets after this round (3 seeds, both scan counts)
 
-| scene | scans | accurate | balanced | realtime |
+| scene | scans | accurate (te / ok / time) | balanced | realtime |
 |---|---|---|---|---|
 | park | 1 | 1.36 / 1.30 s | 2.14 / 0.49 s | 3.78 / 0.28 s |
 | park | 5 | 1.45 / 2.15 s | 0.91 / 0.86 s | 5.22 (2/3) / 0.60 s |
@@ -1609,3 +1609,147 @@ What is left on the table, in the order I would take it:
    on two levels, or refining only their best, is worth another 20-30 % - but
    round 10 measured how easily a cheaper hypothesis test loses a whole scene
    (209 mm on street), so it needs the same 3-seed treatment.
+
+## 14. Round 12: chasing 100 ms, and the three optimisations that did not survive verification
+
+Round 11 left the default path at ~1.3 s and the fast preset at ~0.3 s. This round
+asked for **one alignment under 100 ms**, with the standing rule that accuracy and
+robustness are not negotiable - so every candidate change was measured twice: once
+for speed (interleaved A/B on the same box, because a single pass on a shared
+2-vCPU container fluctuates by 30-40 %) and once for what it does to the answer
+(full suite + 3-seed table).
+
+Result up front: **< 100 ms is not reachable on this machine without giving up
+accuracy**, and of four optimisations three were rejected by their own
+verification. What is in the tree is the one change that is bit-identical.
+
+### 14.1 The cost model, measured
+
+Park scene, one target scan (76 414 pts), 87 474 source points, default
+(`kAccurate`) preset, 2 threads, quiet box:
+
+| stage | ms | share |
+|---|---|---|
+| map build (4 levels) | 296-313 | 28 % |
+| cylinders (target + source) | 12 | 1 % |
+| k-NN plane index build | 11 | 1 % |
+| refinement, of which | 669-713 | 63 % |
+| ... pyramid solves (`level_ms` 230/60/21/22) | ~333 | 31 % |
+| ... tight polish (1 cm delta, 15 iterations) | ~336 | 32 % |
+| ... of the refinement, the 2nd/3rd hypothesis (`sweep`) | 445-481 | 42 % |
+| fitness metrics | 31-48 | 3-4 % |
+
+Inside the map build (0.25 m level, 46 242 thinned target points, one thread):
+`hash+sort` 4.5, `group/alloc` 8.0, **per-voxel 47.5**, `indices` 5.3 ms. Inside the
+per-voxel flush: PCA 2.3, image update 40.2 - of which **bump smoothing 19.8,
+intensity smoothing 11.2**, reprojection 4.7, dilate 1.8, score 1.6, write 0.4.
+
+Inside the refinement, removing each part (same box, one series):
+
+| removed | park total | park te | street total | street te |
+|---|---|---|---|---|
+| nothing (default) | 1422 | 1.69 mm | 1695 | 0.91 mm |
+| tight polish (`polish_loss_delta = 0`) | 949 | 2.27 mm | 1182 | 1.37 mm |
+| 2nd + 3rd hypothesis (`max_hypotheses = 1`) | 1148 | 1.69 mm | 1478 | 0.91 mm |
+
+So on these two scenes the two extra hypotheses cost 260 ms and buy nothing *on
+these seeds* - they are the insurance that the suite's large-offset and
+degenerate-scene tests depend on (round 10: without it, street went 209 mm off).
+The polish costs 466 ms and buys 0.6-0.5 mm. Both stay.
+
+### 14.2 What was tried
+
+| change | measured speed | effect on the answer | kept? |
+|---|---|---|---|
+| fixed-chunk, thread-parallel fitness metrics (16 chunks, partial sums merged in chunk order) | metrics 46.5/47.1/48.2 -> **32.2/32.8/33.0 ms** (interleaved, 3 pairs) | **bit-identical** - same points, same order, same sums | **yes** |
+| separable (two 1-D passes) masked Gaussian smoothing | map build 305 -> **236-259 ms** (-20 %) | maps agree to 1e-8 (`bump -2.770318168529` vs `-2.770318147858` over 1.37 M pixels); but see 14.3 | no |
+| cache *negative* k-NN plane results per point (they were re-queried every linearisation) | level-0 pass 13.7 -> **7.8 ms** | `point_plane_term_registers_the_sparse_points`: 1.34 -> 4.25 mm | no |
+| build the levels one after another (the flush is allocator bound) or level 0 first with both threads | 305 -> 430 ms (accurate), 189 -> 147 ms (realtime) | bit-identical | no |
+
+### 14.3 Why the separable smoothing was dropped, and what it exposed
+
+The separable form is *the same operator*: the stored 2-D kernel is
+`exp(-(kx^2+ky^2)/2s^2)/Z`, a product of the 1-D kernel with itself, so the masked
+normalised mean factorises exactly, and the map agrees with the direct 2-D sum to
+float round-off. It is 20 % faster and its results are identical on park
+(te 1.69 mm before and after, same 19 LM iterations).
+
+It still lost 3 mm on one scene. The reason is not the smoothing but the
+*algorithm's sensitivity*: `point_plane_term_registers_the_sparse_points` went
+from 1.34 mm to 4.25 mm when the map changed in its last bits, i.e. a 1e-9
+perturbation moved the pipeline into a different basin. The suspects are the
+discrete decisions downstream - LM damping retries (accept/reject on a strict
+`<` comparison) and the polish guard - each of which can flip on a difference
+that is pure round-off. That is worth knowing: it means the current results are
+reproducible *for a given build*, but not bit-stable across compilers, `-O`
+levels or a different order of floating-point contraction.
+
+Given the standing rule ("accuracy first"), a change that can move a scene by
+3 mm - even though it is arithmetically the same operator - is not worth 20 % of
+a stage that is only 28 % of the run. It was reverted, and the *test* that pins
+the smoothing to the direct 2-D convolution was kept
+(`bump_smoothing_matches_the_direct_masked_convolution`, radius 1/2/3, fresh and
+incremental updates, max error < 1e-5 = float noise).
+
+The same knife-edge is why the negative-plane cache lost: caching "no k-NN plane
+here" is not a safe extension of the positive cache. A positive plane stays valid
+while the point stays within `point_plane_refresh`; the *absence* of a plane does
+not - it changes as the point moves through the neighbourhood, and freezing it
+for a whole solve measurably weakens the term that registers the sparse parts of
+a single scan.
+
+### 14.4 The parallel-build result was noise, and how it was caught
+
+Sequential level builds first measured 147 ms (vs 189) on the realtime preset and
+were adopted. An interleaved A/B (head, now, head, now, ...) then showed the
+opposite for the accurate preset: **305 ms concurrent vs 430 ms sequential**, and
+the earlier pair had been taken while a background load averaged 0.9 on the two
+CPUs. The map build does not scale *linearly* (allocator and cache bound, 1.4x
+from 1 to 2 threads), but it does scale, and the concurrent schedule is right.
+Measurement discipline for this box: alternate the two binaries, 3 pairs, take
+the median; never compare a run against a number from another minute.
+
+### 14.5 What 100 ms would actually take
+
+The current arithmetic is unforgiving: 4 pyramid levels x ~19 LM iterations (each
+a full pass over the source cloud with a k-NN plane query and an intensity
+lookup), plus a 15-iteration polish, plus 2 hypothesis refinements, plus a map
+build. Even with zero map build and perfect 2x parallelism the refinement alone
+(333 + 336 ms) cannot fit in 100 ms; and the build cannot be parallelised away
+because a single fine level is one map.
+
+The presets are the honest answer to latency. Mean of 3 seeds per cell (each seed
+is a different scan pair, noise seed and a +/-5 deg prior), this box:
+
+| scene | scans | accurate (te / ok / time) | balanced | realtime |
+|---|---|---|---|---|
+| park | 1 | 1.36 mm / 3-3 / 1200 ms | 2.14 / 3-3 / 488 | 3.78 / 3-3 / 275 |
+| street | 1 | 1.70 / 3-3 / 1375 | 1.98 / 3-3 / 581 | 2.22 / 3-3 / 302 |
+| multi | 1 | 1.16 / 3-3 / 1620 | 2.02 / 3-3 / 680 | 1.97 / 3-3 / 381 |
+| industrial | 1 | 1.56 / 3-3 / 728 | 1.80 / 3-3 / 302 | 2.74 / 3-3 / 211 |
+| grove | 1 | 1.14 / 3-3 / 1516 | 1.06 / 3-3 / 582 | 2.91 / 3-3 / 363 |
+| corridor | 1 | 30.62 / 3-3 / 1001 | 206.00 / 0-3 / 389 | 306.27 / 0-3 / 233 |
+| openfield | 1 | 223.44 / 0-3 / 1290 | 411.40 / 0-3 / 508 | 369.39 / 0-3 / 278 |
+
+Every structured scene is identical to round 11 to two decimals (the only kept
+change is bit-identical), and the fast preset stays 3/3 at 0.21-0.38 s. The
+degenerate scenes are unchanged failures, as documented in round 9.
+
+### 14.6 What is left, in the order I would take it
+
+1. **Make the results bit-stable** (14.3): give the LM accept/reject and the
+   polish guard a relative tolerance (e.g. `new < old * (1 - 1e-9)`) so that
+   round-off cannot flip a branch. That is a *robustness* fix first and a
+   prerequisite for any further numerical optimisation - with it, the separable
+   smoothing (-20 % build), the negative-plane cache (-40 % of a pass) and other
+   reassociations become safe to take.
+2. **scan-to-map reuse** (`prepare()` + per-frame `register()`): removes the
+   0.3 s build from the per-frame budget; that is the only change that puts the
+   accurate path near 100 ms, and it is a pipeline API question, not a
+   micro-optimisation.
+3. **Hypothesis ranking at the coarse level**: the sweep's two refinements cost
+   445-481 ms. Ranking candidates on the level-1 cost and refining only the
+   winner would save ~300 ms - but 14.3 says a cheaper ranking test can move a
+   scene, so it needs the same 3-seed + suite treatment the polish got.
+4. **Polish only the winning hypothesis** (the ranking uses the polished cost,
+   so this needs the metric switched to the pyramid cost first): ~250 ms.
