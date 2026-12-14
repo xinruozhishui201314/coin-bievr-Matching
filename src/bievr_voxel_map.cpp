@@ -10,6 +10,7 @@
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
+#include <thread>
 #include <cmath>
 #include <numeric>
 #include <tuple>
@@ -53,6 +54,7 @@ VoxelMap::VoxelMap(const VoxelMapConfig& config) : config_(config) {
 }
 
 void VoxelMap::clear() {
+  query_.reset();
   entries_.clear();
   lru_.clear();
   num_observed_ = 0;
@@ -60,6 +62,7 @@ void VoxelMap::clear() {
 
 bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* intensities,
                          const std::vector<double>* ranges) {
+  query_.reset();  // the flat index is a snapshot of entries_
   const Eigen::Index n = points.cols();
   if (n == 0) return false;
   if (intensities != nullptr && static_cast<Eigen::Index>(intensities->size()) != n) {
@@ -114,9 +117,14 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
     i = j;
   }
 
-  // 3) per voxel: update the plane, then fold the points into the images
+  // 3) per voxel: update the plane, then fold the points into the images.
+  //    Voxels are independent here (step 2 already resolved the map structure),
+  //    so this loop is chunked over a fixed number of slices and run in
+  //    parallel: the result does not depend on the thread count, because every
+  //    voxel is visited exactly once and in its own frame.
+  const auto processGroups = [&](const size_t g_begin, const size_t g_end, size_t& observed_local) {
   std::vector<MapPoint> batch;
-  for (size_t g = 0; g < group_start.size(); ++g) {
+  for (size_t g = g_begin; g < g_end; ++g) {
     const uint64_t hash = hashed[group_start[g]].first;
     Entry& entry = entries_.at(hash);
     Voxel& v = entry.voxel;
@@ -135,6 +143,7 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
 
     const bool observed_before = v.observed;
     const bool normal_change = updateNormal(v);
+    if (!observed_before && v.observed) ++observed_local;
 
     if (!observed_before && v.observed) {
       // The voxel just became observable: project the buffered points together
@@ -154,6 +163,32 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
     }
     updateBumpImage(batch, v, normal_change);
     batch.clear();
+  }
+  };
+
+  {
+    const size_t groups = group_start.size();
+    int threads = (config_.max_threads > 0) ? config_.max_threads
+                                           : static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = 1;
+    threads = std::min<int>(threads, 8);
+    const size_t chunks = (groups >= 512) ? std::min<size_t>(static_cast<size_t>(threads), groups) : 1;
+    if (chunks <= 1) {
+      size_t observed_local = 0;
+      processGroups(0, groups, observed_local);
+      num_observed_ += observed_local;
+    } else {
+      std::vector<size_t> observed_local(chunks, 0);
+      std::vector<std::thread> pool;
+      pool.reserve(chunks);
+      for (size_t c = 0; c < chunks; ++c) {
+        const size_t begin = groups * c / chunks;
+        const size_t end = groups * (c + 1) / chunks;
+        pool.emplace_back([&, begin, end, c]() { processGroups(begin, end, observed_local[c]); });
+      }
+      for (std::thread& thread : pool) thread.join();
+      for (const size_t count : observed_local) num_observed_ += count;
+    }
   }
 
   // 4) LRU eviction
@@ -221,7 +256,8 @@ bool VoxelMap::updateNormal(Voxel& v) {
 
   if (!v.observed) {
     v.observed = true;
-    ++num_observed_;
+    // Note: `num_observed_` is counted by the caller, which runs this loop in
+    // parallel over disjoint voxel sets (a shared counter here would race).
   }
   return update;
 }
@@ -468,6 +504,59 @@ const Voxel* VoxelMap::voxel(uint64_t hash) const {
   const auto it = entries_.find(hash);
   if (it == entries_.end() || !it->second.voxel.observed) return nullptr;
   return &it->second.voxel;
+}
+
+void VoxelMap::buildQueryIndex() const {
+  auto index = std::make_unique<QueryIndex>();
+  const size_t observed = std::max<size_t>(16, num_observed_);
+  size_t capacity = 16;
+  while (capacity < 2 * observed) capacity <<= 1;
+  index->mask = capacity - 1;
+  index->keys.assign(capacity, 0);
+  index->voxels.assign(capacity, nullptr);
+  for (const auto& entry : entries_) {
+    if (!entry.second.voxel.observed) continue;
+    uint64_t slot = mixHash(entry.first) & index->mask;
+    while (index->voxels[slot] != nullptr) slot = (slot + 1) & index->mask;
+    index->keys[slot] = entry.first;
+    index->voxels[slot] = &entry.second.voxel;
+  }
+  query_ = std::move(index);
+}
+
+const VoxelMap::QueryIndex& VoxelMap::queryIndex() const {
+  if (!query_) buildQueryIndex();
+  return *query_;
+}
+
+const Voxel* VoxelMap::voxelAtFast(const Vector3d& point) const {
+  const QueryIndex& index = queryIndex();
+  if (index.voxels.empty()) return nullptr;
+  const uint64_t key = hashOf(point);
+  uint64_t slot = mixHash(key) & index.mask;
+  while (true) {
+    const Voxel* candidate = index.voxels[slot];
+    if (candidate == nullptr) return nullptr;
+    if (index.keys[slot] == key) return candidate;
+    slot = (slot + 1) & index.mask;
+  }
+}
+
+const Voxel* VoxelMap::nearestObservedVoxelFast(const Vector3d& point) const {
+  double best_sq = std::numeric_limits<double>::max();
+  const Voxel* best = nullptr;
+  // Same candidate order and tie-breaking as nearestObservedVoxel(): self, then
+  // +x, -x, +y, -y, +z, -z, keeping the first of equal distances.
+  for (const Vector3d& offset : neighbor_offsets_) {
+    const Voxel* candidate = voxelAtFast(point + offset);
+    if (candidate == nullptr) continue;
+    const double sq = (point - candidate->centroid()).squaredNorm();
+    if (sq < best_sq) {
+      best_sq = sq;
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 const Voxel* VoxelMap::voxelAt(const Vector3d& point) const { return voxel(hashOf(point)); }

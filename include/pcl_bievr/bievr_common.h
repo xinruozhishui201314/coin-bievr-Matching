@@ -177,6 +177,18 @@ inline uint64_t expandBits(int32_t v) {
   return x;
 }
 
+/// Multiplicative mix for open-addressed tables keyed by a voxel hash: the Morton
+/// code of `hashVoxel` has very structured low bits, which makes linear probing
+/// degenerate. `mixHash` spreads them (Knuth's 64-bit constant, high bits out).
+inline uint64_t mixHash(uint64_t h) {
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  return h;
+}
+
 inline uint64_t hashVoxel(const Eigen::Vector3i& v) {
   return expandBits(v.x()) | (expandBits(v.y()) << 1) | (expandBits(v.z()) << 2);
 }

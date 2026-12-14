@@ -196,6 +196,12 @@ struct SolverConfig {
   double prior_translation_weight = 0.0;
   double prior_rotation_weight = 0.0;
 
+  /// Threads used to linearise over the source cloud (0 = all hardware threads).
+  /// The loop is cut into a *fixed* number of chunks, so the result is identical
+  /// for any thread count - only the wall clock changes. Set 1 for
+  /// single-threaded, reproducible timing runs.
+  int max_threads = 0;
+
   /// Upper bound on the number of source points used by the solver (safety net).
   int64_t max_source_points = 200000;
   /// Minimum fraction of source points that must find a correspondence for the

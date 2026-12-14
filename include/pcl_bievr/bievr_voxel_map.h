@@ -22,6 +22,7 @@
 #define PCL_BIEVR_BIEVR_VOXEL_MAP_H_
 
 #include <cstdint>
+#include <memory>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -93,6 +94,9 @@ struct VoxelMapConfig {
   double pixel_size = 0.05; ///< bump/intensity pixel size [m]
   int min_points_per_voxel = 4;  ///< BIEVR uses 4 (kNMinValid)
   size_t max_voxels = 4000000;   ///< LRU eviction beyond this
+  /// Worker threads for integrate(); 0 = std::thread::hardware_concurrency().
+  /// The per-voxel work is independent, so the result never depends on it.
+  int max_threads = 0;
   bool smooth = true;            ///< Gaussian smooth the bump image
   int smooth_radius = 1;         ///< kernel radius in pixels (COIN-BIEVR: 1)
   bool use_intensity = true;
@@ -165,6 +169,36 @@ class VoxelMap {
   /// neighbours, the observed voxel whose centroid is closest to `point`.
   const Voxel* nearestObservedVoxel(const Vector3d& point) const;
 
+  // --------------------------------------------------- flat lookup (hot path)
+  /// A flat, cache-friendly index over the observed voxels: an open-addressed
+  /// table from voxel hash to `Voxel*`, built lazily on the first query and
+  /// invalidated by integrate()/clear().
+  ///
+  /// Why: the solver queries the map once (up to 8 times, through the 7-neighbour
+  /// fallback) per source point per linearisation - 40 k x 8 x 20 queries per
+  /// alignment. `std::unordered_map<uint64_t, Entry>` costs ~40-60 ns per probe
+  /// there, which measured as 40 % of the per-point cost of the solve
+  /// (docs/REVIEW.md 12). The same information in an open-addressed table costs
+  /// ~5-10 ns per probe. The lookup semantics are identical to voxelAt() /
+  /// nearestObservedVoxel() (same candidate set, same tie-breaking), so the
+  /// solver's results do not change - this is a pure data-structure change.
+  struct QueryIndex {
+    std::vector<uint64_t> keys;              ///< per slot, the voxel hash
+    std::vector<const Voxel*> voxels;        ///< per slot, the voxel (nullptr = free)
+    std::vector<int32_t> slots;
+    uint64_t mask = 0;
+    size_t size_bytes() const {
+      return keys.capacity() * sizeof(uint64_t) + voxels.capacity() * sizeof(const Voxel*) +
+             slots.capacity() * sizeof(int32_t);
+    }
+  };
+
+  /// Builds (once) and returns the flat index.
+  const QueryIndex& queryIndex() const;
+  /// Same results as voxelAt() / nearestObservedVoxel(), through the flat index.
+  const Voxel* voxelAtFast(const Vector3d& point) const;
+  const Voxel* nearestObservedVoxelFast(const Vector3d& point) const;
+
   /// Number of allocated voxels (observed or not) and of observed ones.
   size_t numVoxels() const { return entries_.size(); }
   size_t numObservedVoxels() const { return num_observed_; }
@@ -211,6 +245,7 @@ class VoxelMap {
   void computeScore(Voxel& voxel) const;
   void computeIntensityStructure(Voxel& voxel) const;
   Vector3d voxelOrigin(const Vector3d& point) const;
+  void buildQueryIndex() const;
 
   VoxelMapConfig config_;
   double inv_voxel_size_ = 2.0;
@@ -219,6 +254,7 @@ class VoxelMap {
   Eigen::MatrixXd corner_offsets_;
   Eigen::MatrixXf gauss_kernel_;
   std::vector<Eigen::Vector3d> neighbor_offsets_;
+  mutable std::unique_ptr<QueryIndex> query_;
   std::unordered_map<uint64_t, Entry> entries_;
   std::list<uint64_t> lru_;
   size_t num_observed_ = 0;

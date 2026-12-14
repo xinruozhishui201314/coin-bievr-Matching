@@ -11,7 +11,9 @@
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
 
 namespace bievr {
 
@@ -175,15 +177,20 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   const double point_plane_refresh_sq =
       config_.point_plane_refresh * config_.point_plane_refresh;
 
-  double cost = 0.0;
-  int effective = 0;
-  int n_point_plane = 0;
-  int n_relative_cylinder = 0;
-  int n_intensity = 0;
-  int unmatched = 0;
-
-  Matrix6d H_local = Matrix6d::Zero();
-  Vector6d b_local = Vector6d::Zero();
+  // Partial sums of one contiguous slice of the source cloud. The loop is cut
+  // into a *fixed* number of chunks (kChunks), so the summation order - and
+  // therefore the result, bit for bit - does not depend on how many threads the
+  // machine runs. Threads only change who computes which chunk.
+  struct Accum {
+    double cost = 0.0;
+    int effective = 0;
+    int point_plane = 0;
+    int relative_cylinder = 0;
+    int intensity = 0;
+    int unmatched = 0;
+    Matrix6d H = Matrix6d::Zero();
+    Vector6d b = Vector6d::Zero();
+  };
 
   // Nearest validated cylinder whose surface the point is on (within the gate and
   // inside the observed axial span). Returns the *surface* residual,
@@ -281,7 +288,17 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   };
 
   const Eigen::Index n = source_->cols();
-  for (Eigen::Index i = 0; i < n; ++i) {
+  const auto runChunk = [&](const Eigen::Index begin, const Eigen::Index end,
+                            Accum& acc) {
+  double cost = 0.0;
+  int effective = 0;
+  int n_point_plane = 0;
+  int n_relative_cylinder = 0;
+  int n_intensity = 0;
+  int unmatched = 0;
+  Matrix6d H_local = Matrix6d::Zero();
+  Vector6d b_local = Vector6d::Zero();
+  for (Eigen::Index i = begin; i < end; ++i) {
     const Vector3d p_W = R_T * source_->col(i) + t_T;
 
     // Point-to-plane accumulation for a plane given by (normal, residual at the
@@ -383,8 +400,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     double u = 0.0;
     double v = 0.0;
     for (const VoxelMap* candidate_map : maps_) {
-      const Voxel* candidate = candidate_map->voxelAt(p_W);
-      if (candidate == nullptr) candidate = candidate_map->nearestObservedVoxel(p_W);
+      const Voxel* candidate = candidate_map->voxelAtFast(p_W);
+      if (candidate == nullptr) candidate = candidate_map->nearestObservedVoxelFast(p_W);
       if (candidate == nullptr || !candidate->planar) continue;
       const Vector3d p_img_c = candidate->T_C_W * p_W;
       const double inv_px_c = candidate_map->invPixelSize();
@@ -427,8 +444,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       //     estimate as accurate as a full point-to-plane solve.
       if (config_.plane_fallback_weight > 0.0 && !maps_.empty()) {
         const VoxelMap* plane_map = maps_.front();
-        const Voxel* plane_voxel = plane_map->voxelAt(p_W);
-        if (plane_voxel == nullptr) plane_voxel = plane_map->nearestObservedVoxel(p_W);
+        const Voxel* plane_voxel = plane_map->voxelAtFast(p_W);
+        if (plane_voxel == nullptr) plane_voxel = plane_map->nearestObservedVoxelFast(p_W);
         if (plane_voxel != nullptr && plane_voxel->planar) {
           const Vector3d normal = plane_voxel->normal();
           const double r_plane = normal.dot(p_W - plane_voxel->centroid());
@@ -472,8 +489,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           (config_.structure_max_voxel <= 0.0 ||
            maps_.front()->voxelSize() <= config_.structure_max_voxel)) {
         const VoxelMap* fine_map = maps_.front();
-        const Voxel* cell = fine_map->voxelAt(p_W);
-        if (cell == nullptr) cell = fine_map->nearestObservedVoxel(p_W);
+        const Voxel* cell = fine_map->voxelAtFast(p_W);
+        if (cell == nullptr) cell = fine_map->nearestObservedVoxelFast(p_W);
         if (cell != nullptr && cell->observed &&
             cell->num_points >= static_cast<size_t>(config_.structure_min_points)) {
           const Vector3d d = p_W - cell->centroid();
@@ -564,8 +581,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     double u_int = u;
     double v_int = v;
     for (const VoxelMap* coarse : intensity_maps_) {
-      const Voxel* candidate = coarse->voxelAt(p_W);
-      if (candidate == nullptr) candidate = coarse->nearestObservedVoxel(p_W);
+      const Voxel* candidate = coarse->voxelAtFast(p_W);
+      if (candidate == nullptr) candidate = coarse->nearestObservedVoxelFast(p_W);
       if (candidate == nullptr || !candidate->planar) continue;
       const Vector3d p_img_c = candidate->T_C_W * p_W;
       const double inv_px_c = coarse->invPixelSize();
@@ -611,6 +628,70 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       H_local.noalias() += wJ.transpose() * J_int;
       b_local.noalias() += wJ.transpose() * r_int;
     }
+  }
+
+  acc.cost = cost;
+  acc.effective = effective;
+  acc.point_plane = n_point_plane;
+  acc.relative_cylinder = n_relative_cylinder;
+  acc.intensity = n_intensity;
+  acc.unmatched = unmatched;
+  acc.H = H_local;
+  acc.b = b_local;
+  };
+
+  // Fixed chunking => machine-independent results (see Accum above).
+  constexpr int kChunks = 16;
+  const int chunks = (n >= kChunks * 64) ? kChunks : 1;
+  std::vector<Accum> accum(static_cast<size_t>(chunks));
+  std::vector<Eigen::Index> bounds(static_cast<size_t>(chunks) + 1);
+  for (int c = 0; c <= chunks; ++c) {
+    bounds[static_cast<size_t>(c)] = n * c / chunks;
+  }
+  int max_threads = config_.max_threads;
+  if (max_threads <= 0) {
+    max_threads = static_cast<int>(std::thread::hardware_concurrency());
+  }
+  const int threads = std::min<int>(chunks, std::max(1, max_threads));
+  if (threads <= 1) {
+    for (int c = 0; c < chunks; ++c) {
+      runChunk(bounds[static_cast<size_t>(c)], bounds[static_cast<size_t>(c) + 1],
+               accum[static_cast<size_t>(c)]);
+    }
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(threads));
+    std::atomic<int> next_chunk{0};
+    for (int t = 0; t < threads; ++t) {
+      pool.emplace_back([&]() {
+        while (true) {
+          const int c = next_chunk.fetch_add(1);
+          if (c >= chunks) break;
+          runChunk(bounds[static_cast<size_t>(c)], bounds[static_cast<size_t>(c) + 1],
+                   accum[static_cast<size_t>(c)]);
+        }
+      });
+    }
+    for (std::thread& thread : pool) thread.join();
+  }
+
+  double cost = 0.0;
+  int effective = 0;
+  int n_point_plane = 0;
+  int n_relative_cylinder = 0;
+  int n_intensity = 0;
+  int unmatched = 0;
+  Matrix6d H_local = Matrix6d::Zero();
+  Vector6d b_local = Vector6d::Zero();
+  for (const Accum& acc : accum) {
+    cost += acc.cost;
+    effective += acc.effective;
+    n_point_plane += acc.point_plane;
+    n_relative_cylinder += acc.relative_cylinder;
+    n_intensity += acc.intensity;
+    unmatched += acc.unmatched;
+    H_local += acc.H;
+    b_local += acc.b;
   }
 
   // 5) unmatched points cost the saturation value, so that the objective does not
