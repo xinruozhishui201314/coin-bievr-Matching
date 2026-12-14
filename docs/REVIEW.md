@@ -1753,3 +1753,132 @@ degenerate scenes are unchanged failures, as documented in round 9.
    scene, so it needs the same 3-seed + suite treatment the polish got.
 4. **Polish only the winning hypothesis** (the ranking uses the polished cost,
    so this needs the metric switched to the pyramid cost first): ~250 ms.
+
+## 15. Round 13: tie tolerances, and a polish that is paid once
+
+Round 12 ended with an ordered plan: (1) make the discrete comparisons tolerant
+so results stop depending on the last bit, then re-take the numerically
+equivalent optimisations; (2) scan-to-map reuse; (3) coarse-level hypothesis
+ranking; (4) polish only the winning hypothesis. This round did (1) and (4) and
+measured both to the end. The short version: **the tie tolerance does not survive
+its own verification, and the polish does - but only as an opt-in knob, because it
+changes individual scenes.**
+
+### 15.1 What a "tie tolerance" measured
+
+The idea was simple: every discrete decision is a comparison of two robust costs,
+so require a *real* improvement (`candidate < reference * (1 - 1e-9)`) instead of
+a strict `<`, and a 1e-9 map perturbation can no longer decide which basin a scene
+lands in.
+
+Three measurements, 3 seeds each, accurate preset, structured scenes (mm):
+
+| variant | park/1 | park/5 | street/1 | street/5 | multi/1 | multi/5 | industrial/5 |
+|---|---|---|---|---|---|---|---|
+| baseline (round 12) | 1.36 | 1.45 | 1.70 | 1.21 | 1.16 | 0.32 | 0.63 |
+| tolerance in the LM accept/reject too | 2.16 | 1.54 | 2.60 | - | 1.40 | **1.13** | - |
+| tolerance only in the pipeline's decisions | 1.92 | 0.97 | 1.70 | **2.98** | 1.40 | 0.32 | **1.87** |
+
+Both are rejected. The first truncates convergence: a step that improves the cost
+by less than 1e-9 relative is now treated as stationary, so the LM stops one or
+two steps early - multi/5 goes 0.32 -> 1.13 mm (3.5x) for no gain anywhere else.
+
+The second is more interesting, and it is the finding of this round: with the
+tolerance applied *only* to the hypothesis decisions (`better()`,
+`search_accept_margin`, the polish guard), street/5 goes 1.21 -> 2.98 mm and
+industrial/5 0.63 -> 1.87 mm, while corridor/1 30.62 -> 20.38 and openfield/5
+192 -> 95 mm improve. Nothing about the solver changed - only *which of two
+cost-equal hypotheses wins*. In other words **the round-12 baseline cells on those
+seeds are decided by exact ties between hypotheses**, and a tie decided the other
+way is worth 1-2 mm (or 100 mm on a degenerate scene). That is the mechanism
+behind the round-12 instability: not the map, not the smoothings, but a ranking
+that has a genuine tie at the mm level.
+
+It also means a tolerance cannot be "the right" answer: on a tie the two
+candidates really are equivalent by the objective, and any tie-break is arbitrary.
+Making results *stable* therefore needs a strictly better objective (more
+information), not a bigger epsilon. The knob stays out of the code.
+
+### 15.2 Measured conditioning (why single-seed assertions are not decidable)
+
+The same scene (street, one scan, 0.5 m / 5 deg prior) with a synthetic
+perturbation added to every smoothed map image (`+eps` and `*(1+eps)`, one build,
+`eps` from an env var), translation error in mm:
+
+| eps | point planes on | point planes off |
+|---|---|---|
+| 0 | 1.340 | 5.141 |
+| 1e-9 | 1.195 | 3.344 |
+| 1e-8 | 1.365 | 1.348 |
+| 1e-7 | 1.143 | 2.062 |
+| 1e-6 | 1.348 | 3.777 |
+| 1e-5 | 1.108 | 5.126 |
+
+A 1e-9 relative change of the map (i.e. round-off) moves this scene by 0.15 mm
+with the plane term and by 1.8 mm without it, and a 10-seed sweep of the same
+scene gives 0.68-10.03 mm (planes off) / 0.42-37.35 mm (planes on). The estimator
+is simply at its resolution floor here: the bump image is a 2.5 cm pixel grid, the
+residuals are ~0.3 mm, so the objective is flat to well below a millimetre. Any
+"this change made scene X better/worse by 0.5 mm" claim needs 3+ seeds, and the
+tests that pin a single seed at the mm level are documenting a coin flip.
+
+### 15.3 The polish, paid once (kept, opt-in)
+
+The tight polish (1 cm delta, 15 iterations) used to run on **every** refinement -
+three of them, two of which were then thrown away by the hypothesis ranking. It now
+runs on the winner only. Since the ranking quantity changes with it (pyramid cost
+instead of polished cost), it is a named, documented, **off-by-default** knob -
+the same treatment the lossy presets get:
+
+```
+PipelineConfig::polish_winner_only = false;   // default: bit-identical to round 12
+```
+
+Measured with the knob on, accurate preset, 3 seeds, mm:
+
+| scene | baseline | polish-winner-only |
+|---|---|---|
+| park/1 | 1.36 | 1.92 |
+| park/5 | 1.45 | 0.97 |
+| street/1 | 1.70 | 1.70 |
+| street/5 | 1.21 | 0.92 |
+| multi/1 | 1.16 | 1.40 |
+| multi/5 | 0.32 | 0.32 |
+| industrial/1 | 1.56 | 1.61 |
+| grove/5 | 1.07 | 0.94 |
+| corridor/1 | 30.62 | 21.86 |
+| openfield/5 | 192.47 | 95.02 |
+| park/1 time | 1238 ms | 1045 ms |
+
+i.e. -15..-22 % of the refinement for a mixed +/-0.5 mm (and two degenerate scenes
+half the error). `kBalanced` and `kRealtime` enable it (they are already lossy and
+named): on the realtime preset the effect is small in time (its polish is 5
+iterations) but positive in accuracy on the park bench (3.15 -> 2.46 mm), and the
+3-seed preset table keeps realtime's cells identical to round 12.
+
+### 15.4 Verification, including the bug it caught
+
+* **Default path unchanged**: with `polish_winner_only = false` the 3-seed preset
+  table reproduces round 12 **cell for cell** on all 14 accurate rows.
+* 41 tests / 8 684 checks green.
+* The first version of the refactor published the pyramid pose into `Refined` and
+  then polished a *local* copy, so the polished pose was overwritten. The suite
+  caught it - `cylinder_knobs_are_conservative_and_inert_without_cylinders`, which
+  compares two runs that must agree to 1e-9 (0.383799 vs 0.383799 mm, i.e. the
+  8th digit differed). A second bug (the polish time counted twice into
+  `refine_ms`) was caught by `timing_reports_the_stages`.
+* The polish now lives in one `polishInPlace(T, out)` lambda so the inline and the
+  winner-only call run exactly the same code.
+
+### 15.5 What is left
+
+1. **scan-to-map reuse** (`prepare()` + per-frame `register()`): still the only
+   change that removes the ~0.3 s build from the per-frame budget; it is a
+   pipeline-API question (the `Registration` facade would gain a prepared-map
+   entry point) and needs its own round.
+2. **A strictly better objective** for the tie problem (15.1): more effective
+   points on the finest level, or a residual that is not flat below a millimetre
+   (the interpolation-limited bump image is). Without it, ranking ties stay
+   arbitrary and the mm-level table has an irreducible spread.
+3. **Coarse-level hypothesis ranking** (~300 ms): still untried; 15.1 says it must
+   be validated on 3+ seeds and that its ranking ties will be just as arbitrary.

@@ -312,6 +312,17 @@ struct PipelineConfig {
   /// the same threshold applied only as a polish keeps it (4/4). <= 0 disables
   /// the stage.
   double polish_loss_delta = 0.01;
+  /// Polish the winning hypothesis only instead of every refinement.
+  ///
+  /// Off by default: it makes candidate ranking use the *pyramid* cost (one
+  /// threshold, identical for every hypothesis) instead of the polished cost,
+  /// which is a different ranking quantity and moves individual scenes - measured
+  /// (round 13, 3 seeds) park/1 1.36 -> 1.92 mm, multi/1 1.16 -> 1.40 mm, while
+  /// park/5 improved 1.45 -> 0.97 mm and the accurate path got 15 % faster
+  /// (refinement 813 -> 632 ms on park). Because it changes results it is a
+  /// named, documented, off-by-default knob (same rule as the lossy presets), and
+  /// the lossy presets turn it on.
+  bool polish_winner_only = false;
   /// Iterations of the polish stage.
   int polish_iterations = 15;
   /// Accept the polished pose only if it does not *increase* the pyramid's own
