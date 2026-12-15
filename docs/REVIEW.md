@@ -2686,3 +2686,97 @@ The remaining levers are not in this list because they are not equivalent: fewer
 fewer levels, one refinement instead of two, a cheaper step proposal, or an explicit
 accuracy trade. Or more cores: the direct refine and the sweep bucket are ~86 % of a
 frame and scale nearly linearly with threads.
+
+## 23. Core scaling, and what a GPU could and could not do (round 21)
+
+### 23.1 The per-frame scaling curve
+
+Machine: 2 physical cores (`nproc` = 2). One prepared map, `registerToMap()` per frame,
+realtime preset, 3° / 0.5 m prior, min of 4 reps, `-O3`:
+
+| scene | 1 thread | 2 threads | speedup | serial share `f` | projected 4 cores | projected 8 cores |
+|---|---|---|---|---|---|---|
+| park/1 | 140.6 | 81.6 | 1.72x | 0.16 | **52 ms** | 38 ms |
+| park/5 | 162.7 | 98.5 | 1.65x | 0.21 | **67 ms** | 51 ms |
+| grove/1 | 215.7 | 126.9 | 1.70x | 0.18 | **82 ms** | 60 ms |
+| industrial/5 | 134.5 | 79.1 | 1.70x | 0.18 | **51 ms** | 38 ms |
+
+`f` is derived from the measured speedup: `S(2) = 1 / (f + (1-f)/2)`, and the projections
+are `1 / (f + (1-f)/n)` from that same `f`. They are *projections* - a 4-core machine is
+not available here - and they assume `f` stays constant and memory bandwidth does not
+saturate. Two things support them: the parallel stages are the chunked point loop, whose
+chunk count is fixed at 16 (so up to 16 threads have work), and the per-stage numbers move
+as predicted (refine 63 -> 35 ms, sweep 65 -> 34 ms for park/1).
+
+**So the 100 ms target is reachable without touching accuracy at 4 cores**: the worst
+scene projects to 82 ms. On this 2-core box the realtime preset is 82-127 ms per frame.
+
+Threads beyond the core count do not help, and the measurement shows why it matters that
+this is not confused with scaling: on the one-shot `align()` path, 4 and 8 threads on 2
+cores give 177.6 / 197.3 ms vs 187.1 ms at 2 threads (park/1), i.e. flat to worse.
+
+### 23.2 Where the serial share is, and one piece that was removed
+
+`f` is dominated by four things: the source cylinder extraction (RANSAC, 4-11 ms), the
+source pyramid sampling (was 7-12 ms), the per-iteration 6x6 solves and LM bookkeeping, and
+the sweep's ranking.
+
+The sampling turned out to be parallelisable *and* bit-identical: the per-level thinning
+(`gridThin`) keeps all of its state local and each level asks for a different leaf, so the
+levels are independent. They now run side by side (this round): per-frame `map_build_ms`
+7.0 -> 4.8 ms (park/1), 12.4 -> 5.9 ms (grove/1), and the frame 83.4 -> 80.0 / 130.3 ->
+121.9 ms. Verified bit-identical on the 96-case fingerprint.
+
+The rest stays serial on purpose: cylinder extraction is a RANSAC sequence whose draw order
+*is* the result, so splitting it across threads would change every cylinder it finds.
+
+### 23.3 Could a GPU give a large speedup? (measured inputs, honest conclusion)
+
+The GPU-shaped share is the 84 % that parallelises, so in principle the frame could go
+from 81 ms to the serial floor of ~13 ms plus whatever the device costs. Four measured
+facts decide whether that is realistic:
+
+1. **The solver is double precision, and that is not negotiable.** Bit-identity across
+   builds and threads is a project invariant (verified by the fingerprint harness), so the
+   arithmetic must stay `double`. Consumer GPUs run FP64 at 1/32 (GeForce) to 1/64 of
+   FP32 - on a 4090 that is ~1.3 TFLOP/s FP64, *below* a single modern CPU core. Only
+   datacenter parts (A100 9.7, H100 34 TFLOP/s FP64) have the throughput to win. An FP32
+   version would be a different, accuracy-trading solver.
+2. **The working set must live on the device.** The prepared map is per-voxel 64x64 float
+   images: ~64 kB per full voxel, i.e. 100+ MB for a multi-scan submap. Per-frame PCIe
+   transfers (100 MB at ~12 GB/s = 8 ms) would eat the entire budget, so the map has to be
+   resident and the *build* ported or done once.
+3. **The access pattern is hostile to a GPU.** 18.3/20.3 established the pass is
+   arithmetic-bound on the CPU with *scattered* lookups (hash probes into that 100 MB map,
+   then 4 bilnear taps inside a 64x64 image). Those are uncoalesced accesses - exactly the
+   pattern GPU caches handle worst - while the CPU copes because of its large caches.
+4. **The dependency chain caps the win.** ~360 LM iterations per frame are sequential
+   (each needs the previous pose). That is 360 kernel launches plus synchronisations at
+   5-20 us each = 2-7 ms per frame of pure overhead, before any arithmetic, on top of the
+   ~13 ms serial floor. Fusing the iterations into one persistent kernel is possible but the
+   accept/reject decisions are data-dependent, which reintroduces divergence and, worse,
+   makes the reduction order depend on the schedule - the opposite of what the fingerprint
+   invariant requires.
+
+Net: a GPU backend is worth it only on A100/H100-class hardware with the map resident, and
+it would still be bounded by the serial chain at roughly 10-20 ms/frame for the realtime
+preset - a 4-6x win on that hardware, not the 50x the FLOP ratio suggests. What is missing
+here is not code but *verifiability*: this sandbox has no GPU and no CUDA toolchain, so a
+kernel could not be compiled, run or checked against the fingerprint. Shipping it anyway
+would break the rule the whole project has been built on ("no unverified behaviour
+change"), so it stays out of the tree.
+
+What *is* already in place for that path, and is worth noting: round 19's two-phase
+linearise makes the per-point work independent of the reduction (records are replayed in a
+fixed order), which is exactly the structure a deterministic GPU reduction needs. The
+kernel to port first would be `record()`'s payload - residual + Jacobian per source point -
+because it is the only part of the frame that is both large and order-free.
+
+### 23.4 Recommendation
+
+* **Today, no new hardware**: the realtime preset is 82-127 ms/frame on 2 cores and the
+  optimisation programme is exhausted at bit-identity (22.5). A 4-core host meets the
+  100 ms target (projected 52-82 ms); an 8-core host roughly 38-60 ms.
+* **GPU**: only on datacenter hardware, and only as a deliberate project with a GPU CI
+  runner, a CUDA toolchain and the 96-case fingerprint as the acceptance test. It is not a
+  configuration flag away.

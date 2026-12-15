@@ -556,12 +556,39 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   // same numbers as before the split.
   const auto sample_start = clockNow();
   std::vector<FrameLevel> frames(static_cast<size_t>(num_levels));
-  for (int l = num_levels - 1; l >= 0; --l) {
+  // The levels are independent and gridThin() keeps every bit of state local, so
+  // they are sampled side by side: each level's sample is exactly the one the
+  // serial loop produced (same leaf, same cap, same deterministic ordering), which
+  // keeps the per-frame source pyramid bit-identical. This is the only per-frame
+  // stage with real parallel headroom left - the source cylinders are a RANSAC
+  // sequence whose draw order is part of the result.
+  const auto thin_level = [&](int l) {
     const PreparedLevel& level = *prep.levels[static_cast<size_t>(l)];
     FrameLevel& frame = frames[static_cast<size_t>(l)];
     gridThin(source, use_intensity ? &source_values : nullptr,
              level.voxel * map_config.source_leaf_scale, config.max_source_points, frame.source,
              use_intensity ? &frame.intensity : nullptr);
+  };
+  int thin_threads = (config.max_threads > 0) ? config.max_threads
+                                             : static_cast<int>(std::thread::hardware_concurrency());
+  if (thin_threads <= 0) thin_threads = 1;
+  thin_threads = std::min(thin_threads, num_levels);
+  if (thin_threads <= 1) {
+    for (int l = num_levels - 1; l >= 0; --l) thin_level(l);
+  } else {
+    std::atomic<int> next_level{0};
+    const auto worker = [&]() {
+      while (true) {
+        const int l = next_level.fetch_add(1);
+        if (l >= num_levels) break;
+        thin_level(l);
+      }
+    };
+    std::vector<std::thread> helpers;
+    helpers.reserve(static_cast<size_t>(thin_threads - 1));
+    for (int t = 1; t < thin_threads; ++t) helpers.emplace_back(worker);
+    worker();
+    for (std::thread& helper : helpers) helper.join();
   }
   timing.map_build_ms = msSince(sample_start);
 
