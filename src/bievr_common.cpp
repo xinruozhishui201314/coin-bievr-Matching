@@ -9,6 +9,84 @@
 namespace bievr {
 
 // ---------------------------------------------------------------------------
+// ChunkPool
+// ---------------------------------------------------------------------------
+
+ChunkPool::ChunkPool(int workers) {
+  threads_.reserve(static_cast<size_t>(std::max(1, workers)));
+  for (int i = 0; i < std::max(1, workers); ++i) {
+    threads_.emplace_back([this]() { workerLoop(); });
+  }
+}
+
+ChunkPool::~ChunkPool() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+    ++generation_;
+  }
+  start_cv_.notify_all();
+  for (std::thread& worker : threads_) {
+    if (worker.joinable()) worker.join();
+  }
+}
+
+void ChunkPool::workerLoop() {
+  uint64_t seen = 0;
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      start_cv_.wait(lock, [this, seen]() { return stop_ || generation_ != seen; });
+      if (stop_) return;
+      seen = generation_;
+    }
+    drain();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++finished_;
+    }
+    done_cv_.notify_all();
+  }
+}
+
+void ChunkPool::drain() {
+  while (true) {
+    int chunk = 0;
+    const std::function<void(int)>* job = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (next_ >= chunks_ || job_ == nullptr) return;
+      chunk = next_++;
+      job = job_;
+    }
+    (*job)(chunk);
+  }
+}
+
+void ChunkPool::run(int chunks, const std::function<void(int)>& job) {
+  if (chunks <= 0) return;
+  if (threads_.empty()) {
+    for (int c = 0; c < chunks; ++c) job(c);
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    job_ = &job;
+    chunks_ = chunks;
+    next_ = 0;
+    finished_ = 0;
+    ++generation_;
+  }
+  start_cv_.notify_all();
+  drain();
+  std::unique_lock<std::mutex> lock(mutex_);
+  done_cv_.wait(lock, [this]() { return finished_ == static_cast<int>(threads_.size()); });
+  job_ = nullptr;
+  chunks_ = 0;
+  next_ = 0;
+}
+
+// ---------------------------------------------------------------------------
 // NearestNeighborGrid
 // ---------------------------------------------------------------------------
 

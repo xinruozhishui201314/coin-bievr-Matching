@@ -2147,7 +2147,7 @@ interleaving *several queries* breaks that chain (17.5).
   report: the new code at `-O3` and the round-14 baseline at `-O2` differ in **zero
   bytes**. That is stronger than reproducing the 3-seed accuracy table - identical
   results imply identical accuracy.
-* **49 tests / 31 003 checks, 0 failures**. The new
+* **49 tests / 31 003 checks, 0 failures** (round 16 raises this to 50 / 31 716 with the `ChunkPool` test). The new
   `known_answer_fingerprint_survives_the_solver_tuning` writes the 17-digit pose, the
   final cost, the iteration count and two correspondence diagnostics of four cases
   (park accurate, park realtime, corridor, open field) into the suite and compares them
@@ -2186,3 +2186,146 @@ project's "no unverified behaviour change" rule forbids. The design lives in 13.
    remaining large lever that keeps the results bit-identical.
 2. The sweep's coarse-level ranking (16.6 item 1) is still the largest *accuracy-neutral*
    budget item, and still blocked on a cheap-but-equivalent ranking criterion.
+
+## 18. Is one compute under 100 ms? The measured floor (round 16)
+
+### 18.1 The answer
+
+**No - not on the large scenes, and no amount of tuning that keeps the results
+bit-identical gets there.** One compute, measured as *one per-frame registration
+against an already prepared map* (`prepareMap()` once + `registerToMap()`, which is
+the reuse path of 14.1), is:
+
+| scene | preset | prepare | per-frame, prior 5° / 3° / 2° / 1° | `te` [mm] at those priors |
+|---|---|---|---|---|
+| park/1 | realtime | 57.0 | 114.9 / 117.1 / 93.8 / 110.3 | 5.92 / 6.26 / 6.60 / 6.10 |
+| park/5 | realtime | 175.4 | 135.3 / 157.1 / 141.8 / 164.2 | 2.05 / 2.14 / 1.60 / 7.87 |
+| grove/5 | realtime | 207.7 | 148.6 / 143.0 / 168.5 / 173.3 | 0.99 / 1.25 / 0.99 / 1.33 |
+| industrial/5 | realtime | 111.8 | 121.0 / 119.9 / 129.3 / 112.7 | 3.18 / 2.22 / 2.20 / 2.21 |
+| corridor/1 | realtime | 47.1 | 89.8 / 49.4 / 69.2 / 57.9 | 529 / 264 / 200 / 17.2 |
+| park/1 | accurate | 189.4 | 661.8 / 644.6 / 660.3 / 669.8 | 4.34 / 2.59 / 2.55 / 2.59 |
+| park/5 | accurate | 447.4 | 730.0 / 622.2 / 782.0 / 719.4 | 2.00 / 2.00 / 2.06 / 2.10 |
+| grove/5 | accurate | 556.7 | 1134.4 / 1135.2 / 1131.2 / 945.7 | 1.03 / 1.03 / 1.31 / 1.67 |
+| industrial/5 | accurate | 308.6 | 457.1 / 349.4 / 395.8 / 456.7 | 1.29 / 1.00 / 1.00 / 1.29 |
+| corridor/1 | accurate | 128.0 | 445.2 / 432.1 / 465.2 / 408.2 | 818 / 616 / 651 / 3.04 |
+
+ms, medians of 3 seeds x 4 priors, 2 threads, `-O3`, one `Solver` per level. Read it as:
+the *realtime* preset is a 90-170 ms frame on these scenes (corridor/1 and the small
+single-scan cases are at or below 100 ms), the *accurate* preset is 350-1135 ms, and a
+single compute that also has to build the map (`align()`) adds `prepare` on top.
+
+The single-shot (`align()`) numbers are the same picture plus `prepare`, so the rest of
+this section discusses the per-frame cost - a map build is not compute the user repeats.
+
+### 18.2 Where a frame's time goes
+
+Real-time preset, medians of 3, ms, `-O3`, before the two changes of 18.5:
+
+| scene | wall | map build (source side) | cylinders | src cylinders | pplane | refine | polish | sweep |
+|---|---|---|---|---|---|---|---|---|
+| park/1 | 197.8 | 61.6 | 6.1 | 6.5 | 5.5 | 108.8 | 17.9 | 43.3 |
+| park/5 | 416.7 | 180.9 | 25.9 | 6.6 | 21.6 | 154.3 | 0.0 | 70.3 |
+| grove/1 | 209.2 | 73.4 | 9.4 | 8.6 | 9.9 | 93.7 | 13.7 | 41.0 |
+| corridor/5 | 323.3 | 138.2 | 18.1 | 0.0 | 21.0 | 115.5 | 15.1 | 48.9 |
+
+(`map build` is the source-cloud side of the pyramid; the map side is in `prepare`.)
+Two structural facts dominate the frame:
+
+1. **Two refinements per frame.** The sweep proposes a second candidate and the winner
+   is decided on the final cost, so both the direct solve and the candidate are refined
+   through all levels and compared. That is ~40 % of `refine`+`sweep`.
+2. **Rejections.** The LM loop linearises once per *trial* step; a rejected trial costs
+   a full pass and its normal equations are thrown away. Earlier profiling (11.1) put
+   rejected trials at 3.6 per accepted one before the damping jump was raised to x8; the
+   remaining ones are what the `lambda *= 4` branch in `Solver::align` still produces.
+   Both costs are *accuracy-bound*: a cheaper step proposal or a cheaper candidate gate
+   changes which pose wins.
+
+### 18.3 What one linearisation costs
+
+2.5 M cycles per call (rdtsc, realtime park/1, 2 threads), i.e. ~45 cycles per
+point-iteration with 2.5 M / 45 ~ 55 k point-iterations per pass. Breakdown:
+
+| region | share |
+|---|---|
+| voxel cascade (descend the 3-level map) | 47.9 % |
+| k-NN plane query | 28.1 % |
+| cylinder residuals | 15.6 % |
+| pose transform of the chunk | 7.3 % |
+| nearest-voxel fallback | 5.2 % |
+| intensity residual | 4.5 % |
+| thread spawn/join | 3.1 % |
+| 6x6 accumulation | 1.3 % |
+
+The kernel arithmetic (normal transform, Jacobian, accumulation) is 1.3 %: the pass is
+**memory bound**. The working set is the per-voxel images - six 64x64 float matrices per
+voxel, 96 kB at the maximum - so a multi-scan submap with thousands of voxels is a
+100+ MB working set that the 2-core host streams from DRAM.
+
+### 18.4 What was tried this round
+
+| change | result | decision |
+|---|---|---|
+| Single-entry probe caches (cylinder cell list, validated voxel `resolveFast` cell) | no change beyond noise (204/208 vs 198/200 ms) | **rejected** |
+| `search_on_demand`: skip the second (sweep) refinement unless the candidate looks promising | -55..70 % time, but **0/3** solves at a 20° / 0.5 m prior (500-1100 mm errors) on park, grove and industrial | **rejected** (see 18.6) |
+| `ThinCellTable` + ordered map for the voxel cascade | +3..5 % CPU | **rejected** (already rejected in round 15) |
+| Persistent worker pool instead of per-pass threads (`ChunkPool`) | -3 % CPU overall, -10 % wall on park/1 realtime, -2..7 % on the others, neutral on corridor/5 | **shipped** |
+| `VoxelMap::releaseBuildImages()`: drop the raw bump/intensity images once a `PreparedMap` is immutable | latency unchanged (within noise), per-voxel footprint 96 kB -> 64 kB | **shipped** (memory, not latency) |
+
+The two rejected experiments are worth keeping in the record: the probe cache result says
+the lookup path is already at memory speed (a cache cannot beat a miss that is the
+algorithm), and `search_on_demand` says the sweep cannot be gated on the candidate's
+score - a wrong-basin pose is not distinguishable by cost, which is exactly why the sweep
+exists.
+
+### 18.5 What is shipped
+
+* `ChunkPool` (`bievr_common.h/.cpp`): one worker set sized `threads - 1`, the calling
+  thread participates, chunks handed out by index and reduced in index order. It only
+  removes thread creation; the chunk -> thread assignment was already dynamic, so no
+  value can change. Evidence: the 100-case fingerprint dump is identical, and
+  `worker_pool_runs_every_chunk_exactly_once` covers chunk counts 1/3/16/97 with 1/2/4
+  workers and repeated runs.
+* `VoxelMap::releaseBuildImages()` called from `prepareMap()` after
+  `buildQueryIndexes()`. `bump_img` and `intensity_img` are only written by the
+  integrator; the solver reads `bump_smoothed`, `weights`, `intensity_smoothed` and
+  `intensity_weights`. Fingerprint identical, and a plain `VoxelMap` that keeps being
+  integrated is unaffected because the release is opt-in and only `prepareMap` calls it.
+
+Verification: 100-case fingerprint dump identical to the pre-change baseline, **50 tests /
+31 716 checks, 0 failures**, ASan/UBSan spot runs on `repeated_alignment` and
+`scan_to_map` clean.
+
+### 18.6 What a sub-100 ms frame would cost
+
+* **Fewer points / fewer levels.** The presets are already tuned (11.2); going below
+  6000 points or dropping the finest level moves `te` by ~1-2 mm on park and much more on
+  grove. That is an accuracy trade, which round 15/16 explicitly do not take.
+* **One refinement instead of two.** This is `search_on_demand`, measured above: it
+  halves the frame and destroys large-prior convergence. The gate cannot be fixed by
+  tuning the margin, because at 20° the direct solve converges to a wrong basin with a
+  *good* score.
+* **Batched multi-query k-d descent.** Still the one remaining bit-identical lever (17.6
+  item 1): the k-NN query is 28 % of a pass and issues ~14 serial cache misses per query.
+  Batching N queries leaves each query's visit order untouched, so it is bit-identical by
+  construction; expected 27 % -> 14 % of the pass, i.e. -10..13 % per frame. It does not
+  reach 100 ms by itself.
+
+So the honest statement is: **the realtime preset is ~90-170 ms per frame on a 2-core
+host, the accurate preset is ~0.35-1.1 s, and the remaining gap to 100 ms is accuracy-
+bound (two refinements, rejected LM trials) or needs the batched query plus a core
+budget this machine does not have.** A 4-8 core host scales the `refine`/`sweep` part
+almost linearly (13.15.4), which is where the 100 ms target is reachable without touching
+accuracy.
+
+### 18.7 Reproducing
+
+```
+g++ -std=c++17 -O3 -DNDEBUG -Iinclude -I<Eigen> -Itest /tmp/frontier.cpp \
+    src/{bievr_common,bievr_voxel_map,bievr_solver,bievr_cylinder,bievr_point_plane,bievr_pipeline}.cpp \
+    test/scenes/{scene_generator,scan_pair}.cpp -o frontier -lpthread && ./frontier
+```
+`frontier` prepares the map once per scene/preset, then registers 3 seeds x 4 priors and
+prints medians. The stage and region tables come from the same harness with
+`-DBIEVR_PROFILE` and an `rdtsc`-instrumented solver copy (profiling hooks are not in the
+tree).

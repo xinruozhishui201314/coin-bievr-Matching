@@ -142,6 +142,36 @@ RunOutcome runOn(const scene::ScanPair& pair, const bievr::PipelineConfig& confi
 // ---------------------------------------------------------------------------
 // SE(3) conventions
 // ---------------------------------------------------------------------------
+TEST(worker_pool_runs_every_chunk_exactly_once) {
+  // The solver's point loop is handed to a persistent pool instead of to freshly
+  // created threads. The pool is only correct if every chunk is executed exactly
+  // once and the caller returns only after the last one - the reduction order is
+  // the caller's, so the result stays schedule independent.
+  for (int workers : {1, 2, 4}) {
+    bievr::ChunkPool pool(workers);
+    CHECK(pool.workers() == workers);
+    for (int chunks : {1, 3, 16, 97}) {
+      std::vector<int> hits(static_cast<size_t>(chunks), 0);
+      std::vector<std::thread::id> thread_of(static_cast<size_t>(chunks));
+      pool.run(chunks, [&](int c) {
+        ++hits[static_cast<size_t>(c)];
+        thread_of[static_cast<size_t>(c)] = std::this_thread::get_id();
+      });
+      for (int c = 0; c < chunks; ++c) CHECK(hits[static_cast<size_t>(c)] == 1);
+      // A second run must be served by the same pool (no leaked generation
+      // state): nothing is skipped and no chunk is run twice.
+      std::vector<int> again(static_cast<size_t>(chunks), 0);
+      pool.run(chunks, [&](int c) { ++again[static_cast<size_t>(c)]; });
+      for (int c = 0; c < chunks; ++c) CHECK(again[static_cast<size_t>(c)] == 1);
+    }
+  }
+  // With one worker the calling thread does all the work.
+  bievr::ChunkPool solo(1);
+  std::vector<int> counts(8, 0);
+  solo.run(8, [&](int c) { ++counts[static_cast<size_t>(c)]; });
+  for (int c = 0; c < 8; ++c) CHECK(counts[static_cast<size_t>(c)] == 1);
+}
+
 TEST(se3_exp_log_roundtrip) {
   std::mt19937 rng(42);
   std::uniform_real_distribution<double> u(-1.0, 1.0);

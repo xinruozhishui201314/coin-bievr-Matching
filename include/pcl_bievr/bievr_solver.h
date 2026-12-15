@@ -25,6 +25,7 @@
 #define PCL_BIEVR_BIEVR_SOLVER_H_
 
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "pcl_bievr/bievr_common.h"
@@ -335,6 +336,14 @@ class Solver {
   const std::vector<Cylinder>* source_cylinders_ = nullptr;
   const SourceCylinderBinding* source_binding_ = nullptr;
   const PointPlaneIndex* point_planes_ = nullptr;
+  /// Persistent worker pool for the chunked point loop. Created on first use and
+  /// sized to `linearize`'s thread count: a Gauss-Newton pass is a ~1 ms job that
+  /// used to create and join its threads every time (3.1 % of the linearisation
+  /// time at the realtime preset, measured). `mutable` because linearize() is const
+  /// and the pool is a cache of threads, not of results.
+  mutable std::unique_ptr<ChunkPool> pool_;
+  mutable int pool_threads_ = 0;
+
   /// Per-source-point cache of the matched k-NN plane. `mutable` because
   /// linearize() is const but the cache is an implementation detail.
   mutable std::vector<uint8_t> point_plane_cached_;

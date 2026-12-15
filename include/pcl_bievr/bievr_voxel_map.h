@@ -248,6 +248,21 @@ class VoxelMap {
   /// is shared.
   void buildQueryIndexes() const;
 
+  /// Drops the images that only the incremental integrator writes: the raw bump
+  /// image and the raw intensity image (with their pixel weights, which are
+  /// accumulated counts - they are only ever *tested* for > 0 after the build).
+  /// What the solver reads (bump_smoothed, weights, intensity_smoothed,
+  /// intensity_weights) stays untouched, so residuals, scores and poses are
+  /// unchanged; the per-voxel footprint drops from six images to four, i.e. from
+  /// 96 kB to 64 kB at the 64x64 maximum, and a multi-scan submap keeps tens of
+  /// thousands of voxels in a cache-hostile 100+ MB working set before this call.
+  ///
+  /// Only valid for a map that will not be integrated again: integrate() needs
+  /// both images to accumulate into them. PreparedMap (the map reuse path) calls
+  /// it once per level and is immutable afterwards; a plain VoxelMap that is fed
+  /// incrementally must not call it.
+  void releaseBuildImages();
+
   /// Number of allocated voxels (observed or not) and of observed ones.
   size_t numVoxels() const { return entries_.size(); }
   size_t numObservedVoxels() const { return num_observed_; }

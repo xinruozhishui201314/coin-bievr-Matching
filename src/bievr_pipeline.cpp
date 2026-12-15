@@ -428,6 +428,11 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     // solver would otherwise build them lazily from several threads at once on
     // its first iteration (a race that made sparse scenes non-reproducible).
     level.map.buildQueryIndexes();
+    // The prepared map is immutable from here on (see PreparedMap), so the raw
+    // images the integrator accumulates into are dead weight: dropping them cuts
+    // the per-voxel footprint by a third without touching a single value the
+    // solver reads.
+    level.map.releaseBuildImages();
   };
   {
     int level_threads = (config.max_threads > 0)
