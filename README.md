@@ -105,6 +105,16 @@ reg.align(prior);                   // Eigen::Isometry3d
   speed/accuracy operating point, not a ceiling. `docs/REVIEW.md` 28 has the
   histograms, the planarity-gate and point-to-line experiments (both measured as
   trades, not free wins) and the per-scene-class recommendations.
+* **Upstream comparison, line by line (round 27)** - the reference
+  (`ethz-asl/COIN-BIEVR`) **drops** every source point that resolves no height-image
+  pixel and has no planarity test at all; the fallbacks this library adds are what
+  keep 30-52 % of a sparse scan in the problem. The point-to-line fallback is now
+  **on by default** (`line_weight = 0.5`, guarded by `structure_gate_fraction = 0.25`
+  of a voxel edge): 96-case battery median 1.908 -> 1.757 mm, valid 86 -> 88/96,
+  park/5's worst case 13.33 -> 4.21 mm, at the cost of the corridor's degenerate
+  along-axis valley. Full difference table (11 rows: coverage, planarity, Jacobian,
+  intensity mask, loss, basin, point selection, map update, smoothing, LM) and the
+  "how to get the most accuracy" recipe are in `docs/REVIEW.md` 29.
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.

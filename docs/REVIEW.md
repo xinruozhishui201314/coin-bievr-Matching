@@ -3583,3 +3583,155 @@ the *anchor* (voxel centroid) that is biased. Fitting a small plane *at the quer
 point* from the voxel's own points (a bilinear/barycentric patch regression instead
 of the nearest-centroid plane) is the same data with a better anchor, and would
 strengthen the pure mode exactly where it is weakest today.
+
+## 29. Round 27: the unstructured fallback is ON by default - and a line-by-line comparison with upstream
+
+### 29.0 What changed
+
+1. **`line_weight = 0.5` and `structure_gate_fraction = 0.25` are the defaults.** The
+   point-to-line (unstructured) fallback - the closest thing this pipeline has to the
+   reference's "no plane -> weaker residual" step - is no longer opt-in, by explicit
+   request. It is *guarded* rather than trusted (29.3).
+2. **`structure_gate_fraction`** (new, solver + pipeline): reject an unstructured
+   residual larger than that fraction of a voxel edge. A line fitted to one voxel's
+   points cannot explain a point a quarter edge away; without the gate the same
+   weight measured 49/96 battery cases worse and one corridor case flipped by 1.4 m.
+3. **Fixed a stage-timing accounting bug** the new default exposed: `refine_ms`
+   could go *negative* (-54.5 ms measured) because a candidate refinement's own
+   polish had already been subtracted from `refine_ms` and the candidate's full
+   duration was subtracted again. Now only the non-polish part is moved.
+4. **`weight_by_range`** exposed in `PipelineConfig` (upstream ships `weighted: True`).
+   Through `align()` it is inert: the pipeline has no per-point range channel, and
+   the 96-case battery is identical to the last digit with it on. Only a caller that
+   integrates a `VoxelMap` directly can supply ranges.
+5. Tests: the known-answer catalogue was **regenerated** (the default changed the
+   trajectories by design), three tests were re-derived to the new measurements, and
+   the rest of the suite is unchanged. 61/61 pass.
+
+### 29.1 What the reference code actually does (source-verified)
+
+`ethz-asl/COIN-BIEVR` @ `c26f92d` (2026-11-23), `src/ls_optimizer.cpp`, per point:
+
+```cpp
+size_t hash = map_.hashIndex(p_W);
+const Voxel* voxel = map_.getVoxel(hash);
+if (!voxel) {                              // 7-neighbour fallback, then...
+  if (!map_.nearestVoxel(p_W, hash)) continue;   // ...the point is DROPPED
+  voxel = map_.getVoxel(hash);
+  if (!voxel) continue;
+}
+...
+if (!sampleValueAndGradient(voxel->bump_smoothed_, voxel->bump_weights_, x, y, I, dIdx, dIdy))
+  continue;                                // no valid pixel -> DROPPED
+const double r = p_o.z() - I;              // the one and only geometric residual
+```
+
+and `src/coin_bievr_map.cpp::updateNormal`:
+
+```cpp
+if (voxel.num_points_ < kNMinValid) return false;   // kNMinValid = 4, no planarity test
+Eigen::Vector3d normal = solver.eigenvectors().col(0);
+voxel.observed_ = true;
+```
+
+So: **the reference has no plane fallback and no point-to-point fallback** - a point
+that resolves no pixel contributes nothing, and `numEffectivePoints` counts pixel
+hits only. The "no plane -> weaker residual" step the request describes is not in the
+upstream code; it is one of this port's additions (`plane_fallback_weight`,
+`line_weight`, the k-NN plane), and it is what this round turned on by default.
+
+### 29.2 Difference by difference, and whether it can move accuracy
+
+| # | aspect | upstream (`c26f92d`, `config/params.yaml`) | this library | accuracy impact |
+|---|---|---|---|---|
+| 1 | unmatched point | **dropped** | plane fallback 0.5 + k-NN plane 0.5 + point-to-line 0.5 (all default) | the largest difference: 30-52 % of a sparse scan is unmatched here *with* the fallbacks, 60-77 % without them (28.4). On well-conditioned scenes it is worth 1-3x |
+| 2 | planarity | none (`num_points >= 4`) | 2-D PCA test (`planarity_threshold`, `min_inplane_ratio`) | gate off: corridor pure 356 -> 195 mm; gate on: grove full 4.70 vs 1.74 mm. Trade, kept on |
+| 3 | image Jacobian | finite difference of two separately interpolated values | analytic derivative of the *masked normalised* interpolant | consistent Gauss-Newton step at patch borders; verified against finite differences |
+| 4 | intensity validity | samples `intensity_smoothed_` with `bump_weights_` | separate `intensity_weights` | upstream can sample an unobserved intensity as 0 and emit a large spurious `r` |
+| 5 | robust loss | Huber, linear tails | Geman-McClure (saturating) default | bounds the influence of a gross outlier, which is what makes the fallbacks safe to enable |
+| 6 | basin | IMU prior | 4-level pyramid + yaw sweep | same accuracy at the minimum; ours converges from 1-3 m without an IMU |
+| 7 | point selection | informed sampling, 0.1 m downsample, `n_intensity_voxels: 100` | deterministic grid thinning + full pyramid | upstream feeds the map a *selected* subset, which is why its pixel hit rate is higher than a raw sparse scan's |
+| 8 | intensity gating | top-100 textured voxels, incidence angle, range | per-level `intensity_max_level`, range | ours is less selective; measured neutral on these scenes |
+| 9 | map update | `weighted: True` (per-return range) | `weight_by_range` opt-in, inert through `align()` | identical numbers when enabled (no range channel) |
+| 10 | smoothing | `smooth: True`, radius from the kernel | radius 2 default (measured best, see the knob's doc) | radius 2 vs 1: park 5-scan 4.33 -> 1.91 mm |
+| 11 | LM details | `lambda = 1e-9 * max(H)`, eps 1e-4 / 1e-5 | `1e-6 * max(H)`, machine-tight eps + plateau rule, step rejection x4 | convergence criterion only; the pose is the same minimum |
+
+Only rows 1, 2, 3, 4 and 10 can move the *solution*; 6 and 11 change which minimum
+you reach and how fast; 7 and 8 change what data the map sees.
+
+### 29.3 Why this gate value: the measurement
+
+`line_weight` sweep on the 96-case battery (6 scenes x 4 seeds x 2 presets x 2
+priors, 2 threads), `te` in mm:
+
+| configuration | median | mean | valid | vs previous default |
+|---|---|---|---|---|
+| `line_weight = 0` (previous default) | 1.908 | 34.37 | 86/96 | - |
+| 0.5, gate off | 1.728 | 53.23 | 85/96 | 44 better / 49 worse |
+| 0.5, gate = 0.5 edge | 1.916 | 45.41 | 88/96 | 44 better / 45 worse |
+| **0.5, gate = 0.25 edge (new default)** | **1.757** | 49.20 | **88/96** | 45 better / 47 worse |
+
+Per scene (median / worst, mm):
+
+| scene | previous default | new default | worst case |
+|---|---|---|---|
+| building/2 | 0.984 / 2.14 | 1.013 / 1.97 | -8 % |
+| grove/5 | 0.875 / 3.50 | 0.895 / 2.46 | -30 % |
+| industrial/5 | 1.179 / 3.01 | 1.171 / 3.30 | neutral |
+| park/1 | 3.578 / 7.26 | 3.308 / 6.97 | -8 % / -4 % |
+| park/5 | 2.157 / 13.33 | 2.135 / **4.21** | **-68 %** |
+| corridor/2 | 116.1 / 616 | 188.2 / 1279 | degenerate, see 29.4 |
+
+The term is therefore enabled with a guard that costs nothing on structured scenes
+(-8 % to +3 %) and removes the heavy tail on the vegetated/pole scenes (-30 %,
+-68 %), at the price of the corridor's along-axis axis.
+
+### 29.4 The corridor "regression" is a degenerate direction, not the fallback
+
+Four worst corridor/acc cases, `acc` preset, `lw0` vs `lw0.5`, with the search and
+polish switched off independently:
+
+| case | lw 0 | lw 0.5 | lw 0.5, no search | lw 0.5, no polish | mean cost lw0 / lw0.5 | cost_ratio |
+|---|---|---|---|---|---|---|
+| s0 p0 | 25.06 | 811.13 | 811.13 | 44.12 | 3.6e-5 / 3.5e-5 | 0.999 / 0.999 |
+| s0 p1 | 5.48 | 375.31 | 495.74 | 375.31 | 3.3e-5 / 3.3e-5 | 0.996 / 1.000 |
+| s3 p1 | 7.68 | 1357.05 | 1357.05 | 1357.05 | 3.3e-5 / 3.0e-5 | 0.999 / 1.000 |
+
+The differences appear with the sweep and the polish both off, and the objective
+differs by ~10 % in the fifth significant digit between a 7 mm and a 1.36 m pose:
+the corridor's along-axis direction is a flat valley, not a well-posed minimum
+(the same conclusion section 6 reached for the un-augmented configuration). A term
+that adds ~1000 correspondences selects a different point in that valley. That axis
+needs an odometry prior or fusion - no residual model can fix it.
+
+### 29.5 How to get the most out of COIN-BIEVR (measured recipe)
+
+1. **Feed it dense patches.** The reference's residual is a *pixel* lookup: its hit
+   rate is 3-11 % on a single sparse scan and 25-37 % on a 5-scan submap at 0.25 m /
+   2.5 cm. Use submaps, 0.25 m voxels, 2.5 cm pixels, `smooth_radius = 2`.
+2. **Keep the three fallbacks on** (the new default). They are what covers the
+   30-52 % of a sparse scan that upstream silently drops; on sparse or vegetated
+   scenes they are worth 1.5-3x, and they cost ~10-20 % of a frame.
+3. **Use the pyramid + yaw sweep** when there is no IMU prior (that is upstream's
+   job for the IMU it has): the basin is 1-3 m against ~0.5 m for a single level.
+4. **Keep the photometric term on** for floor-dominated or unstructured scenes; gate
+   it by range and level as upstream does by textured-voxel count and incidence.
+5. **Match the robust threshold to the sensor** (`huber_delta` ~ 4-5 sigma of the
+   range noise; 0.1 m at 2 cm noise) and keep the polish threshold tight (1 cm).
+6. **Read `num_weak`, `cost_ratio`, `counts`**: a flat valley looks converged and
+   cheap. Fuse with odometry on a weak axis instead of trusting a centimetre.
+7. **Do not enable** `line_perp_weight` (tangential, forbids sliding: 3.6-4.8 m on
+   an open field, section 9) or `blob_weight` (biased by half a voxel).
+8. `weight_by_range` is inert through `align()`; it only matters if you integrate a
+   `VoxelMap` yourself with the sensor's per-return ranges.
+
+### 29.6 What is still different from upstream, and not measured here
+
+* **Informed sampling** (`preprocess.informed_sampling`, `n_intensity_voxels`) is
+  not implemented: this library selects source points deterministically. That is a
+  *coverage* mechanism, i.e. the one thing that matters most - the honest way to
+  close the gap to upstream on dense sensors.
+* **No execution-level comparison with upstream**: it needs Ceres/TBB/OpenCV/glog,
+  which this environment cannot install. What is verified is the residual model, the
+  Jacobian and the estimator's unbiasedness (section 4), and now the correspondence
+  *coverage* claim, which is a property of the source line quoted in 29.1.

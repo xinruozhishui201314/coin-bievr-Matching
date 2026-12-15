@@ -706,8 +706,10 @@ TEST(plane_fallback_uses_the_sparse_points) {
   bievr::PipelineConfig off;
   off.plane_fallback_weight = 0.0;
   off.use_point_planes = false;
+  off.line_weight = 0.0;  // the unstructured fallback is default-on since round 27
   bievr::PipelineConfig on;  // default = 0.5
   on.use_point_planes = false;
+  on.line_weight = 0.0;
   const RunOutcome a = runOn(pair, off, pair.T_target_source);
   const RunOutcome b = runOn(pair, on, pair.T_target_source);
 
@@ -740,23 +742,34 @@ TEST(line_voxels_carry_a_pca_frame) {
   CHECK(!voxel->planar);  // 1-D is not a plane, so the plane path ignores it
 }
 
-TEST(unstructured_fallback_is_opt_in_and_harmless_when_off) {
-  // The point-to-line fallback must be off by default and must not change the
-  // estimate on a well-conditioned scene when it is switched on (it is only
-  // reached where no planar patch exists, and it is restricted to the finest
-  // map). This is the guard that keeps the degenerate-scene work from
-  // perturbing the accuracy numbers of the structured scenes.
+TEST(unstructured_fallback_is_on_by_default_and_still_bounded) {
+  // Round 27: the point-to-line fallback is ON by default (`line_weight = 0.5`,
+  // `structure_gate_fraction = 0.25`), because the reference implementation drops
+  // every point that resolves no pixel and that is 30-52 % of a sparse scan. What
+  // this test pins is that the default is *bounded*: the term is only reached
+  // where no planar patch exists, only on the finest map, only for voxels with
+  // enough points, and only for residuals inside a quarter voxel edge - so a
+  // well-conditioned scene cannot move by centimetres because of it, and the
+  // blob (point-to-centroid) form stays off.
   const scene::Scene park = scene::makeParkScene(1, 40.0);
   const scene::ScanPair pair = makePair(park, 1);
-  bievr::PipelineConfig off;
-  CHECK_NEAR(off.line_weight, 0.0, 1e-12);
-  CHECK_NEAR(off.blob_weight, 0.0, 1e-12);
-  bievr::PipelineConfig on;
-  on.line_weight = 1.0;
+  bievr::PipelineConfig on;  // defaults
+  CHECK_NEAR(on.line_weight, 0.5, 1e-12);
+  CHECK_NEAR(on.structure_gate_fraction, 0.25, 1e-12);
+  CHECK_NEAR(on.blob_weight, 0.0, 1e-12);
+  CHECK_NEAR(on.line_perp_weight, 0.0, 1e-12);
+  bievr::PipelineConfig off = on;
+  off.line_weight = 0.0;
+  on.count_correspondences = true;
+  off.count_correspondences = true;
   const RunOutcome a = runOn(pair, off, pair.T_target_source);
   const RunOutcome b = runOn(pair, on, pair.T_target_source);
   CHECK(a.result.valid);
   CHECK(b.result.valid);
+  CHECK(a.result.counts.line == 0);
+  CHECK(b.result.counts.line > 0);         // the term is really in the problem
+  CHECK(b.result.counts.blob == 0);        // ... and it is the unbiased form only
+  CHECK(b.result.counts.unmatched < a.result.counts.unmatched);
   CHECK_NEAR(a.error.translation, b.error.translation, 0.01);
   CHECK(b.result.correspondence_ratio >= a.result.correspondence_ratio);
 }
@@ -905,9 +918,11 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   off.use_cylinders = false;
   off.search_initial_guess = false;
   off.use_point_planes = false;
+  off.line_weight = 0.0;  // the unstructured fallback is default-on since round 27
   bievr::PipelineConfig on;
   on.search_initial_guess = false;
   on.use_point_planes = false;
+  on.line_weight = 0.0;
   const RunOutcome a = runOn(pair, off, init);
   const RunOutcome b = runOn(pair, on, init);
   CHECK(a.result.valid);
@@ -925,8 +940,10 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   bievr::PipelineConfig off_search;
   off_search.use_cylinders = false;
   off_search.use_point_planes = false;
+  off_search.line_weight = 0.0;
   bievr::PipelineConfig on_search;
   on_search.use_point_planes = false;
+  on_search.line_weight = 0.0;
   const RunOutcome c = runOn(pair, off_search, init);
   const RunOutcome d = runOn(pair, on_search, init);
 
@@ -938,7 +955,9 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   //     Both are pinned: the term must still improve, just less.
   bievr::PipelineConfig off_pp;
   off_pp.use_cylinders = false;
-  const bievr::PipelineConfig on_pp;
+  off_pp.line_weight = 0.0;
+  bievr::PipelineConfig on_pp;
+  on_pp.line_weight = 0.0;
   const RunOutcome e = runOn(pair, off_pp, init);
   const RunOutcome f = runOn(pair, on_pp, init);
   CHECK(e.result.point_plane_points > 0);
@@ -956,6 +975,21 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   CHECK(d.result.valid);
   CHECK(d.error.translation < 0.6 * c.error.translation);
   CHECK(d.error.rotation_deg < 0.3 * c.error.rotation_deg);
+
+  // (d) Round 27: the same pair with the *default* configuration, i.e. with the
+  //     unstructured (point-to-line) fallback on. A pole crossing a voxel is a 1-D
+  //     voxel, so its line model supplies the radial constraint the cylinder used
+  //     to be the only source of: measured 5.0 mm / 0.008 deg without cylinders and
+  //     6.0 mm / 0.010 deg with them, i.e. the two terms overlap and the cylinder's
+  //     radius bias (+/-1 mm) is no longer buying anything here. Both are pinned so
+  //     the overlap cannot silently turn into a regression.
+  const bievr::PipelineConfig off_line;
+  const bievr::PipelineConfig on_line;
+  const RunOutcome g = runOn(pair, off_line, init);
+  const RunOutcome h = runOn(pair, on_line, init);
+  CHECK(g.error.translation < 0.02 * a.error.translation);
+  CHECK_NEAR(h.error.translation, g.error.translation, 2.0);      // [mm]
+  CHECK_NEAR(h.error.rotation_deg, g.error.rotation_deg, 0.02);   // [deg]
 }
 
 TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
@@ -1983,61 +2017,26 @@ TEST(known_answer_fingerprint_survives_the_solver_tuning) {
     int iterations, effective_points, num_point_planes, num_hypotheses;
   };
   // Generated by the round-15 fingerprint battery; see docs/REVIEW.md 17.4.
+  // Regenerated in round 27: the unstructured (point-to-line) fallback became
+  // default-on with a quarter-edge gate, which moves every trajectory by design.
+  // The accuracy consequences of that default are measured in docs/REVIEW.md 29.
   const Kas cases[] = {
-      {kPark,
-       bievr::PipelinePreset::kAccurate,
-       12.0,
-       5.0,
-       1.0,
-       900u,
-       {0.99451714087152143, -2.9163204767877674e-05, 7.1332273796660502e-05, 0.10457366099524661},
-       {5.0011768692251195, 1.001188211491852, -0.00098511945063889991},
-       4.3452495968400359e-05,
-       47,
-       7681,
-       951,
-       3},
-      {kPark,
-       bievr::PipelinePreset::kRealtime,
-       12.0,
-       5.0,
-       1.0,
-       900u,
-       {0.99454871792148014, -0.00012629607114214632, 0.00021317715510421386, 0.1042726535844518},
-       {4.9983964992673791, 1.0013594931405772, -0.0016423952148246013},
-       0.00015849284988504861,
-       12,
-       1950,
-       481,
-       2},
-      {kCorridor,
-       bievr::PipelinePreset::kAccurate,
-       8.0,
-       3.0,
-       0.5,
-       903u,
-       {0.99756403959597029, 0.00014144517947020717, -3.3423303425955871e-05,
-        0.069756474832903745},
-       {2.9369189841291914, 0.49982657917755458, 0.00047638934251737614},
-       3.741582525578229e-05,
-       44,
-       12433,
-       1934,
-       3},
-      {kOpenField,
-       bievr::PipelinePreset::kAccurate,
-       9.0,
-       3.0,
-       1.0,
-       904u,
-       {0.9967301564053106, -3.1856906123790622e-06, -3.8686269099304223e-05,
-        0.080802189360616686},
-       {2.9372106731545697, 1.0062605442943826, -0.00015783094620837239},
-       4.0532234556687127e-05,
-       42,
-       7768,
-       2079,
-       3},
+      {kPark, bievr::PipelinePreset::kAccurate, 12.0, 5.0, 1.0, 900u,
+       {0.99452415920820936, -4.8947527190177693e-05, 0.0001004349152021795, 0.10450686230182014},
+       {5.0009103661165488, 1.0015519152857348, -0.0010850194776722136},
+       4.2624309729367158e-05, 21, 8595, 957, 3},
+      {kPark, bievr::PipelinePreset::kRealtime, 12.0, 5.0, 1.0, 900u,
+       {0.99452719009117996, -8.6431988411945606e-05, 4.1765679684404344e-05, 0.10447803096575509},
+       {5.0003364639850467, 1.0009405508098048, -0.0009732373463035446},
+       0.0001545009315614885, 20, 2135, 459, 2},
+      {kCorridor, bievr::PipelinePreset::kAccurate, 8.0, 3.0, 0.5, 903u,
+       {0.99756415415205868, 5.9569133734462386e-05, -2.2161930430864245e-05, 0.069754959044180262},
+       {2.9405509706222199, 0.49976543957718084, -0.00011850121488392981},
+       3.6826499866175154e-05, 54, 13047, 2374, 3},
+      {kOpenField, bievr::PipelinePreset::kAccurate, 9.0, 3.0, 1.0, 904u,
+       {0.99569376062593962, -1.5957167813523551e-05, 4.617594722236801e-05, 0.092703466298324946},
+       {2.6883090409671824, 0.82595861064674514, -0.00075320973966057077},
+       3.9666731237568973e-05, 73, 8444, 2221, 3},
   };
   scene::Scene park = scene::makeParkScene(1, 40.0);
   scene::Scene corridor = scene::makeCorridorScene(4);
@@ -2082,7 +2081,6 @@ TEST(known_answer_fingerprint_survives_the_solver_tuning) {
     CHECK(r.num_hypotheses == c.num_hypotheses);
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // Round 22: extreme-scenario matrix
@@ -2451,6 +2449,9 @@ TEST(the_planarity_gate_is_a_defensive_deviation_that_costs_constraints) {
   bievr::PipelineConfig gated = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
   gated.max_threads = 2;
   gated.count_correspondences = true;
+  // The unstructured fallback is default-on since round 27 and would take the
+  // points the gate removes, so it is switched off here to isolate the gate.
+  gated.line_weight = 0.0;
   bievr::PipelineConfig ungated = gated;
   ungated.use_planarity_check = false;
 
@@ -2483,6 +2484,7 @@ TEST(the_unstructured_fallback_is_the_missing_piece_of_the_pure_mode) {
   bievr::PipelineConfig pure = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
   pure.max_threads = 2;
   pure.count_correspondences = true;
+  pure.line_weight = 0.0;  // off, so that "on" is the variable of the experiment
   bievr::PipelineConfig with_line = pure;
   with_line.line_weight = 0.5;
 

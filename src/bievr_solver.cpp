@@ -616,6 +616,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           const double edge = fine_map->voxelSize();
           const double spread = std::sqrt(std::max(0.0, cell->pca_eigenvalues(1)));
           const bool one_d = spread < config_.line_spread_ratio * edge;
+          // A residual this large cannot belong to the line/blob of *this* voxel
+          // (see SolverConfig::structure_gate_fraction).
+          const double structure_gate =
+              config_.structure_gate_fraction > 0.0 ? config_.structure_gate_fraction * edge : 0.0;
           const int axes = one_d ? (config_.line_perp_weight > 0.0 ? 2 : 1)
                                  : (config_.blob_weight > 0.0 ? 3 : 0);
           const double weight = one_d ? config_.line_weight : config_.blob_weight;
@@ -627,6 +631,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
               const double axis_scale = std::sqrt(std::max(0.0, axis_weight));
               const Vector3d axis = cell->pca_axes.col(k);
               const double r_axis = axis.dot(d);
+              if (structure_gate > 0.0 && std::abs(r_axis) > structure_gate) continue;
               const double r_scaled = axis_scale * r_axis;
               if (config_.max_correspondence_distance > 0.0 &&
                   std::abs(r_scaled) > config_.max_correspondence_distance) {

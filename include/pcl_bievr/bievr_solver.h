@@ -168,6 +168,17 @@ struct SolverConfig {
   /// Minimum number of target points a voxel needs before its PCA is trusted for
   /// the unstructured fallback (the map's own `min_points_per_voxel`).
   int structure_min_points = 4;
+  /// Reject an unstructured residual larger than `structure_gate_fraction` voxel
+  /// edges [fraction of voxel_size]. A 1-D voxel's line is fitted to the points
+  /// *inside that voxel*, so a residual beyond half an edge means the point does
+  /// not belong to that line any more - it belongs to the neighbouring voxel's
+  /// model, or the "line" is not a line. The same argument bounds the blob form
+  /// (point-to-centroid is quantised to half an edge, so anything larger is pure
+  /// bias). 0.25 (a quarter edge) is the default because it measured best over
+  /// the 96-case battery: median 1.757 mm against 1.908 mm for the term off and
+  /// 1.916 mm for a half-edge gate, with the same valid count (88/96 vs 86/96) and
+  /// the worst park/5 case 13.33 -> 4.21 mm. <= 0 disables the gate.
+  double structure_gate_fraction = 0.25;
   /// Only use the unstructured fallback on maps whose voxel is at most this large
   /// [m]; <= 0 means "any size". This matters: at a 1-2 m coarse voxel a flat
   /// open field is full of thin slivers that *look* 1-D, and their centroid-based

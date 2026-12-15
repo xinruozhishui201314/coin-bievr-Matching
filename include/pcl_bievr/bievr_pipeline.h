@@ -129,6 +129,13 @@ struct PipelineConfig {
   /// 30 k budget and no polish, radius 1 was the better choice - the two knobs
   /// interact, re-measure if you change one of them.
   int smooth_radius = 2;
+  /// Weight each return by min(0.5, 1/range) in the bump-image update
+  /// (VoxelMapConfig::weight_by_range). The upstream COIN-BIEVR configuration
+  /// ships this ON (`map.weighted: True` in its params.yaml); this library keeps it
+  /// OPT-IN because it was never part of a measured default here, and it changes
+  /// the map (i.e. it is map-affecting, not a per-frame knob): see
+  /// docs/REVIEW.md 29.6 for the measurement.
+  bool weight_by_range = false;
   /// Soft prior towards the guess the caller passes in. The residual is the
   /// SE(3) tangent of T_guess^-1 * T, so a translation weight of w adds
   /// 0.5 * w * |dt|^2 / n to the mean loss - i.e. the term competes with the
@@ -164,12 +171,29 @@ struct PipelineConfig {
   /// voxel (trunk/pole/scan ring) gives an exact point-to-line residual along the
   /// two axes perpendicular to it, a blob voxel gives a (biased) point-to-centroid
   /// one. 0 disables it.
-  double line_weight = 0.0;
+  ///
+  /// ON by default since round 27 (`docs/REVIEW.md` 29). The reference
+  /// implementation drops a point that resolves no pixel, which leaves 30-52 % of
+  /// a sparse scan out of the problem entirely; this term is the closest thing the
+  /// paper's own machinery offers for those points. It is guarded rather than
+  /// trusted: only where no planar patch exists, only on the finest level, only
+  /// for voxels with enough points, and only for residuals inside
+  /// `structure_gate_fraction` voxel edges (a line fitted to a voxel's own points
+  /// cannot explain a point a quarter edge away). Measured over the 96-case
+  /// battery: median 1.908 -> 1.757 mm, valid 86 -> 88, park/1 median -8 %,
+  /// park/5 worst case 13.33 -> 4.21 mm (-68 %), grove worst 3.50 -> 2.46 mm; the
+  /// corridor's along-axis error grows because that axis is degenerate (its cost
+  /// changes by ~10 % in the sixth digit between a correct and a 1.3 m pose), which
+  /// is a fusion problem, not a modelling one - see docs/REVIEW.md 29.5.
+  double line_weight = 0.5;
   /// Weight of the blob (point-to-centroid) part of the unstructured fallback.
   /// Biased by half a voxel, off by default; see SolverConfig::blob_weight.
   double blob_weight = 0.0;
   /// Weight of the in-plane axis of a 1-D voxel (see SolverConfig::line_perp_weight).
   double line_perp_weight = 0.0;
+  /// Reject an unstructured (point-to-line / point-to-centroid) residual larger
+  /// than this fraction of a voxel edge; see SolverConfig::structure_gate_fraction.
+  double structure_gate_fraction = 0.25;
   /// Diagnostic: fill LevelReport::counts / PipelineResult::counts with which
   /// branch of the correspondence cascade each point took (docs/REVIEW.md 28).
   /// Off by default; it is bookkeeping in the point loop and changes no result.

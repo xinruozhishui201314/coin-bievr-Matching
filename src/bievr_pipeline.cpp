@@ -287,6 +287,7 @@ std::uint64_t preparedMapSignature(const Matrix3X& target,
   hashValue(h, config.planarity_threshold);
   hashValue(h, config.min_inplane_ratio);
   hashValue(h, config.smooth_radius);
+  hashValue(h, config.weight_by_range);
   hashValue(h, config.target_thin_leaf);
   hashValue(h, config.loss_delta);
   hashValue(h, config.loss_delta_scale);
@@ -415,6 +416,7 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     map_config.planarity_threshold = config.planarity_threshold;
     map_config.min_inplane_ratio = config.min_inplane_ratio;
     map_config.smooth_radius = std::max(1, config.smooth_radius);
+    map_config.weight_by_range = config.weight_by_range;
     map_config.use_intensity = target_intensity_ok;
     // A prepared map is built once and only queried afterwards (see
     // PreparedMap), so the incremental bookkeeping (LRU order, pending points)
@@ -689,6 +691,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     cfg.line_weight = config.line_weight;
     cfg.blob_weight = config.blob_weight;
     cfg.line_perp_weight = config.line_perp_weight;
+    cfg.structure_gate_fraction = config.structure_gate_fraction;
     cfg.count_correspondences = config.count_correspondences;
     // The unstructured (point-to-line) fallback is only meaningful on the finest
     // map: a 1-2 m voxel in an open field is a sliver, not a line.
@@ -982,8 +985,11 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
         // refine_ms and sweep_ms - on park/1 realtime that made the reported stages
         // add up to ~1.6x the frame. Move the pass instead of counting it twice:
         // refine_ms is now the direct solve only, sweep_ms is scoring + candidates.
+        // A candidate's own polish already subtracted itself from refine_ms inside
+        // refine(); subtracting it again here is what once drove refine_ms negative
+        // (round 27 exposed it: -54.5 ms on a park frame with two candidates).
         timing.sweep_ms += candidate_ms - polish_inside;
-        timing.refine_ms -= candidate_ms;
+        timing.refine_ms -= (candidate_ms - polish_inside);
         hypothesis_costs.push_back(candidate_costs[k]);
         ++used_hypotheses;
         ++timing.num_refinements;
