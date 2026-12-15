@@ -108,11 +108,26 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
   // 2) allocate the voxels of every hash present in this cloud
   std::vector<size_t> group_start;
   std::vector<size_t> group_end;
+  // A group that cannot reach min_points_per_voxel will not be observed at the end
+  // of this call either. An incremental map still needs it: the returns are
+  // buffered (pending_points) and a *later* integrate() can make it observable. A
+  // batch-only map cannot - it is built once - and nothing reads an unobserved
+  // voxel: both flat indexes are built from observed ones, the solver only ever
+  // returns observed ones, and forEachObservedVoxel filters them. So for such a
+  // map the voxel (and its hash-table node) is not created at all, which is most
+  // of a diffuse cloud: half a million scattered outlier returns are half a
+  // million one-point voxels nobody can see (measured: the hostile-cloud build in
+  // docs/REVIEW.md 25).
+  const size_t min_points = static_cast<size_t>(std::max(1, config_.min_points_per_voxel));
   for (size_t i = 0; i < hashed.size();) {
     size_t j = i + 1;
     while (j < hashed.size() && hashed[j].first == hashed[i].first) ++j;
     const uint64_t hash = hashed[i].first;
     auto it = entries_.find(hash);
+    if (it == entries_.end() && config_.batch_only && (j - i) < min_points) {
+      i = j;  // cannot become observable in a one-shot build: nobody can read it
+      continue;
+    }
     if (it == entries_.end()) {
       Entry fresh;
       fresh.lru_it = lru_.end();
@@ -121,10 +136,14 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
       // neighbours without inverting the Morton hash.
       fresh.index = voxelIndex(hashed[i].second.head<3>(), inv_voxel_size_);
       it = entries_.emplace(hash, std::move(fresh)).first;
-      it->second.voxel.pending_points.reserve(8);
-      lru_.push_front(hash);
-      it->second.lru_it = lru_.begin();
-    } else {
+      if (config_.batch_only) {
+        it->second.lru_it = lru_.end();
+      } else {
+        it->second.voxel.pending_points.reserve(8);
+        lru_.push_front(hash);
+        it->second.lru_it = lru_.begin();
+      }
+    } else if (!config_.batch_only) {
       // Move to the front of the LRU list (most recently used).
       lru_.splice(lru_.begin(), lru_, it->second.lru_it);
       it->second.lru_it = lru_.begin();
@@ -169,7 +188,9 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
       v.pending_points.clear();
       v.pending_points.shrink_to_fit();
     } else if (!v.observed) {
-      v.pending_points.insert(v.pending_points.end(), batch.begin(), batch.end());
+      if (!config_.batch_only) {
+        v.pending_points.insert(v.pending_points.end(), batch.begin(), batch.end());
+      }
       continue;
     }
 
@@ -208,8 +229,9 @@ bool VoxelMap::integrate(const Matrix3X& points, const std::vector<double>* inte
     }
   }
 
-  // 4) LRU eviction
-  while (entries_.size() > config_.max_voxels && !lru_.empty()) {
+  // 4) LRU eviction (a batch-only map has no LRU order to evict in; see
+  // VoxelMapConfig::batch_only)
+  while (!config_.batch_only && entries_.size() > config_.max_voxels && !lru_.empty()) {
     const uint64_t victim = lru_.back();
     auto it = entries_.find(victim);
     if (it != entries_.end()) {
@@ -290,23 +312,26 @@ bool VoxelMap::updateNormal(Voxel& v) {
 bool VoxelMap::updateBumpImage(const std::vector<MapPoint>& points, Voxel& v, bool normal_change) {
   if (!v.observed) return false;
 
-  Eigen::MatrixXi changed;
+  // Scratch planes reused across voxels (the per-voxel loop runs on several
+  // threads, hence thread_local): resizing a byte buffer in place keeps two
+  // heap allocations per voxel off the path.
+  thread_local ChangeMask changed;
+  thread_local ChangeMask changed_dilated;
   if (normal_change) {
     // The plane/frame changed: reproject the existing image into the new frame.
     const ImageBounds bounds = computeImageSize(v, points.empty() ? v.centroid() : points[0].head<3>());
     reprojectImage(v, bounds, changed);  // also resets T_C_W to the new frame
   } else {
-    changed = Eigen::MatrixXi::Zero(v.bump_img.rows(), v.bump_img.cols());
+    changed.reset(static_cast<int>(v.bump_img.rows()), static_cast<int>(v.bump_img.cols()), 0);
   }
 
   writePoints(points, v, changed);
 
-  Eigen::MatrixXi changed_dilated;
   if (normal_change) {
     // Everything in a freshly reprojected image has to be smoothed.
-    changed_dilated = Eigen::MatrixXi::Ones(v.bump_img.rows(), v.bump_img.cols());
+    changed_dilated.reset(static_cast<int>(v.bump_img.rows()), static_cast<int>(v.bump_img.cols()), 1);
   } else {
-    changed_dilated = Eigen::MatrixXi::Zero(v.bump_img.rows(), v.bump_img.cols());
+    changed_dilated.reset(static_cast<int>(v.bump_img.rows()), static_cast<int>(v.bump_img.cols()), 0);
     dilateMask(changed, v.weights, changed_dilated);
   }
 
@@ -355,7 +380,7 @@ VoxelMap::ImageBounds VoxelMap::computeImageSize(const Voxel& v,
   return bounds;
 }
 
-void VoxelMap::reprojectImage(Voxel& v, const ImageBounds& bounds, Eigen::MatrixXi& changed) {
+void VoxelMap::reprojectImage(Voxel& v, const ImageBounds& bounds, ChangeMask& changed) {
   const Eigen::MatrixXf bump_old = v.bump_img;
   const Eigen::MatrixXf weights_old = v.weights;
   const Eigen::MatrixXf intensity_old = v.intensity_img;
@@ -368,7 +393,7 @@ void VoxelMap::reprojectImage(Voxel& v, const ImageBounds& bounds, Eigen::Matrix
   v.intensity_img.setZero(bounds.height, bounds.width);
   v.intensity_smoothed.setZero(bounds.height, bounds.width);
   v.intensity_weights.setZero(bounds.height, bounds.width);
-  changed.setZero(bounds.height, bounds.width);
+  changed.reset(bounds.height, bounds.width, 0);
 
   // New image frame: origin at (u_min, v_min, 0), axes of the voxel plane frame.
   const Vector3d p_planar(bounds.u_min, bounds.v_min, 0.0);
@@ -396,13 +421,13 @@ void VoxelMap::reprojectImage(Voxel& v, const ImageBounds& bounds, Eigen::Matrix
         v.intensity_img(y, x) = intensity_old(i, j);
         v.intensity_weights(y, x) = intensity_weights_old(i, j);
       }
-      changed(y, x) = 1;
+      changed.at(y, x) = 1;
     }
   }
 }
 
 void VoxelMap::writePoints(const std::vector<MapPoint>& points, Voxel& v,
-                           Eigen::MatrixXi& changed) {
+                           ChangeMask& changed) {
   for (const MapPoint& p : points) {
     const Vector3d p_img = v.T_C_W * p.head<3>();
     const int x = static_cast<int>(std::round(p_img.x() * inv_px_size_));
@@ -433,23 +458,23 @@ void VoxelMap::writePoints(const std::vector<MapPoint>& points, Voxel& v,
       }
       v.intensity_weights(y, x) = static_cast<float>(iw_old + weight_new);
     }
-    changed(y, x) = 1;
+    changed.at(y, x) = 1;
   }
 }
 
-void VoxelMap::dilateMask(const Eigen::MatrixXi& changed, const Eigen::MatrixXf& weights,
-                          Eigen::MatrixXi& changed_dilated) const {
-  for (int i = 0; i < changed.rows(); ++i) {
-    for (int j = 0; j < changed.cols(); ++j) {
-      if (changed(i, j) != 1) continue;
+void VoxelMap::dilateMask(const ChangeMask& changed, const Eigen::MatrixXf& weights,
+                          ChangeMask& changed_dilated) const {
+  for (int i = 0; i < changed.rows; ++i) {
+    for (int j = 0; j < changed.cols; ++j) {
+      if (changed.at(i, j) != 1) continue;
       for (int k = -1; k <= 1; ++k) {
         const int i_n = i + k;
-        if (i_n < 0 || i_n >= changed.rows()) continue;
+        if (i_n < 0 || i_n >= changed.rows) continue;
         for (int l = -1; l <= 1; ++l) {
           const int j_n = j + l;
-          if (j_n < 0 || j_n >= changed.cols()) continue;
+          if (j_n < 0 || j_n >= changed.cols) continue;
           if (weights(i_n, j_n) <= 0.0f) continue;
-          changed_dilated(i_n, j_n) = 1;
+          changed_dilated.at(i_n, j_n) = 1;
         }
       }
     }
@@ -457,30 +482,71 @@ void VoxelMap::dilateMask(const Eigen::MatrixXi& changed, const Eigen::MatrixXf&
 }
 
 void VoxelMap::maskedGaussianSmooth(const Eigen::MatrixXf& image, const Eigen::MatrixXf& mask,
-                                    const Eigen::MatrixXi& changed,
+                                    const ChangeMask& changed,
                                     Eigen::MatrixXf& image_smooth) const {
   const int rows = static_cast<int>(image.rows());
   const int cols = static_cast<int>(image.cols());
+  if (rows <= 0 || cols <= 0) return;
+  if (mask.rows() != image.rows() || mask.cols() != image.cols()) return;
   const int radius = static_cast<int>(gauss_kernel_.rows()) / 2;
-  for (int y = 0; y < rows; ++y) {
-    for (int x = 0; x < cols; ++x) {
-      if (!changed(y, x)) continue;
+
+  // Two facts make this cheap without changing a single value any consumer sees:
+  //
+  //  * The kernel is small (2r+1 = 3 or 5) and a voxel holds a handful of
+  //    returns, so a 13x13 patch has ~10 valid pixels of ~170. The reference loop
+  //    smoothed *every* changed pixel - including the ~160 masked-out ones, which
+  //    cost (2r+1)^2 taps each to produce a value nobody can read.
+  //  * The value of a masked-out pixel is unreadable by construction: every
+  //    consumer (sampleMaskedBilinear / ...WithGradient, computeScore,
+  //    computeIntensityStructure) gates on the same mask, so an interpolation can
+  //    only ever touch pixels with mask > 0. Those pixels are the only ones whose
+  //    smoothed value is defined; the rest is written as 0 (deterministic for
+  //    diagnostics) and skipped.
+  //
+  // The remaining taps keep the reference accumulation order (ky ascending, then
+  // kx ascending) and its double accumulation, so every readable value - and
+  // therefore every residual, score and pose - is bit-identical. The bounds are
+  // clamped once per pixel instead of four compares per tap, and the three images
+  // are walked through row pointers.
+  const Eigen::Index istride = image.rows();  // Eigen is column major
+  const Eigen::Index mstride = mask.rows();
+  const Eigen::Index kstride = gauss_kernel_.rows();
+  const float* img = image.data();
+  const float* msk = mask.data();
+  const float* kern = gauss_kernel_.data();
+  const Eigen::Index changed_stride = changed.rows;
+  const uint8_t* chg = changed.data.data();
+  float* out = image_smooth.data();
+  const Eigen::Index ostride = image_smooth.rows();
+
+  for (int x = 0; x < cols; ++x) {
+    const int kx_begin = -std::min(radius, x);
+    const int kx_end = std::min(radius, cols - 1 - x);
+    for (int y = 0; y < rows; ++y) {
+      const Eigen::Index base = static_cast<Eigen::Index>(y) + static_cast<Eigen::Index>(x) * istride;
+      if (chg[static_cast<Eigen::Index>(y) + static_cast<Eigen::Index>(x) * changed_stride] != 1) continue;
+      if (msk[base] <= 0.0f) {
+        out[static_cast<Eigen::Index>(y) + static_cast<Eigen::Index>(x) * ostride] = 0.0f;
+        continue;
+      }
+      const int ky_begin = -std::min(radius, y);
+      const int ky_end = std::min(radius, rows - 1 - y);
       double weighted_sum = 0.0;
       double weight_sum = 0.0;
-      for (int ky = -radius; ky <= radius; ++ky) {
-        const int yy = y + ky;
-        if (yy < 0 || yy >= rows) continue;
-        for (int kx = -radius; kx <= radius; ++kx) {
-          const int xx = x + kx;
-          if (xx < 0 || xx >= cols) continue;
-          if (mask(yy, xx) <= 0.0f) continue;
-          const double w = gauss_kernel_(ky + radius, kx + radius);
-          weighted_sum += image(yy, xx) * w;
+      const Eigen::Index col = static_cast<Eigen::Index>(x);
+      const Eigen::Index base_msk = static_cast<Eigen::Index>(y) + col * mstride;
+      for (int ky = ky_begin; ky <= ky_end; ++ky) {
+        const float* krow = kern + static_cast<Eigen::Index>(ky + radius) * kstride;
+        for (int kx = kx_begin; kx <= kx_end; ++kx) {
+          const Eigen::Index ji = static_cast<Eigen::Index>(kx);
+          if (msk[base_msk + static_cast<Eigen::Index>(ky) + ji * mstride] <= 0.0f) continue;
+          const double w = krow[kx + radius];
+          weighted_sum += img[base + static_cast<Eigen::Index>(ky) + ji * istride] * w;
           weight_sum += w;
         }
       }
-      image_smooth(y, x) = (weight_sum > 0.0) ? static_cast<float>(weighted_sum / weight_sum)
-                                              : 0.0f;
+      out[static_cast<Eigen::Index>(y) + col * ostride] =
+          (weight_sum > 0.0) ? static_cast<float>(weighted_sum / weight_sum) : 0.0f;
     }
   }
 }

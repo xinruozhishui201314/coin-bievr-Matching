@@ -420,7 +420,13 @@ struct PipelineConfig {
 /// by pyramid level (0 = finest). A "real-time" budget is dominated by
 /// `level_ms[0]` x refinements + `map_build_ms`, which is why both are reported.
 struct PipelineTiming {
-  double map_build_ms = 0.0;       ///< pyramid maps + source sampling
+  /// Wall clock of the target-side build: the pyramid levels, the cylinder
+  /// extraction, the k-NN plane index and (when enabled) the metric index all run
+  /// as jobs on one worker set, so this is their union, not their sum.
+  double map_build_ms = 0.0;
+  /// Duration of the individual target-side jobs. They overlap with each other
+  /// and are already included in map_build_ms; they are reported for diagnosis,
+  /// and must not be added to it.
   double cylinders_ms = 0.0;       ///< target cylinder extraction
   double source_cylinders_ms = 0.0;
   double point_planes_ms = 0.0;    ///< k-NN plane index build

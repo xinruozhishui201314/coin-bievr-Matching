@@ -2929,3 +2929,136 @@ points inflate the voxel set and the per-voxel work), and it is a one-time cost 
 the per-frame path (`registerToMap` on a prepared map, 22.5) does not pay it. Making
 `prepareMap` fast on hostile clouds is a separate piece of work with its own bit-identity
 question, so it is listed as an open item rather than patched under time pressure.
+
+## 25. Map construction: cutting the one-off build in half (round 23)
+
+`prepareMap()` is the target side of the pipeline: three pyramid levels of
+bump/intensity voxel maps, the cylinder model, the per-point k-NN plane index and
+(optionally) the metric index. Once per map - but in the one-shot path and for
+every map a mapper adds, it is on the critical path, and round 22 showed it
+dominates the hostile-cloud case (982 of 1457 ms). This round rebuilt it from the
+stage timings up. Everything below is **bit-identical** on the 96-case
+fingerprint: poses, costs, iteration counts, correspondence counts and every
+diagnostic are unchanged, and the map is the same map.
+
+### 25.1 Where the time actually went
+
+Instrumenting `prepareMap()` end to end (park, realtime preset, one thread per
+level, `BE_MAPPROF` hook removed again) gave a clear ordering:
+
+| stage | park/1 | park/5 | note |
+|---|---|---|---|
+| per-level `integrate()` | 48.3 + 31.9 + 16.6 ms | 3x that | 75-85 % of the build |
+| of which `updateBumpImage` | 32.6 / 25.3 / 14.1 ms | | **83 % of the per-voxel loop** |
+| of which `updateNormal` (PCA) | 1.7 ms | | the 3x3 eigen solve is *not* the problem |
+| sort + group + indexes | 1.6 + 5.3 + 3.2 ms | | |
+| cylinders / plane index | 6 + 6 ms | 21 + 19 ms | |
+
+The culprit inside `updateBumpImage` was the masked Gaussian: a 13x13 patch at a
+5x5 kernel is 169 windows x 25 taps x 2 images = ~8.5 k tap iterations **per
+voxel**, and it ran for every *changed* pixel - including the ~160 of 169 whose
+mask is zero, i.e. pixels that a voxel holding 10 returns cannot possibly have
+information about.
+
+### 25.2 The four changes
+
+1. **Smooth only the pixels that are defined.** Every consumer of a smoothed
+   image (`sampleMaskedBilinear`, `...WithGradient`, `computeScore`,
+   `computeIntensityStructure`) gates its stencil on the same mask, so a pixel
+   with `weights == 0` is unreadable by construction: its smoothed value cannot
+   reach a residual, a score or a pose. Those pixels are now written as 0 and
+   skipped; the ~10 readable pixels of a patch keep the *exact* reference
+   accumulation order (ky ascending, then kx ascending, double accumulator), so
+   every readable value is bit-identical. Window bounds are clamped once per
+   pixel instead of four compares per tap, and the three images are walked
+   through row pointers. **`updateBumpImage`: 32.6 -> 8.3 ms per level (3.9x).**
+2. **A batch-only map does not do incremental bookkeeping.** `prepareMap` builds
+   a map that is never integrated again, so it sets the new
+   `VoxelMapConfig::batch_only`: no LRU list node per voxel, no `pending_points`
+   buffer, and - the big one - **no voxel at all for a hash group that cannot
+   reach `min_points_per_voxel`**. Such a voxel can never be observed in a
+   one-shot build, and nothing ever reads an unobserved one: both flat indexes
+   are built from observed voxels, the solver only returns observed ones, and
+   `forEachObservedVoxel` filters them. In a diffuse cloud this is most of the
+   work: half a million scattered returns used to become half a million one-point
+   voxels, with a hash node, a `Voxel` and an index entry each.
+3. **Byte masks instead of `Eigen::MatrixXi`.** `changed` / `changed_dilated` were
+   two heap matrices allocated per voxel and per call; they are now one
+   `std::vector<uint8_t>` sized in place, reused per thread.
+4. **One worker set for all target-side jobs.** The pyramid levels, the cylinder
+   extraction, the plane index and the metric index are independent jobs that used
+   to run strictly one after another, leaving a core idle for a third of the
+   build. They now share one dynamic job queue. Each job writes only its own
+   object, so neither the thread count nor the schedule can change a value.
+
+### 25.3 What it buys
+
+`prepareMap()`, min of 3, 2 cores (`/tmp/frame23.cpp`; the per-frame column is
+`registerToMap` on the already-prepared map):
+
+| case | rt before | rt after | | acc before | acc after | |
+|---|---|---|---|---|---|---|
+| park/1 | 66.8 ms | **34.3 ms** | x1.95 | 142.6 ms | **48.4 ms** | x2.95 |
+| park/5 | 218.7 | **121.1** | x1.81 | 454.7 | **193.1** | x2.35 |
+| grove/7 | 326.7 | **194.8** | x1.68 | 779.0 | **378.5** | x2.06 |
+| indust/6 | 175.0 | **103.1** | x1.70 | 443.9 | **282.8** | x1.57 |
+| per frame (park/1) | 87.1 | 85.6 | unchanged | 562.9 | 574.6 | unchanged |
+| per frame (park/5) | 119.9 | 119.0 | unchanged | 670.1 | 635.0 | unchanged |
+
+The one-shot `align()` (build + frame) follows: park/1 171.8 -> 131.4 ms, park/5
+381.2 -> 278.1, grove/7 543.3 -> 423.3, indust/6 293.3 -> 208.0 (realtime), and
+741.5 -> 653.0 / 1255.9 -> 920.0 / 2044.8 -> 1611.1 / 921.3 -> 773.8 (accurate).
+
+Round 22's hostile cloud - the case that motivated all this - improves most,
+because it is made of one-point voxels: **park/5 + 50 % diffuse outliers 905 ->
+282 ms (x3.2)**, park/1 + 50 % 154 -> 62 ms (x2.5).
+
+The per-frame path is deliberately untouched: it never re-built the map, and
+`registerToMap` numbers stay inside the noise floor of this 2-core host.
+
+### 25.4 Accuracy
+
+Unchanged, and provably so: the 96-case fingerprint (4 seeds x 6 scenes x 2
+presets x 2 priors, 17 significant digits for pose, cost, iterations,
+correspondence counts, fitness, inliers, condition number, degeneracy, cylinder
+and plane counts) is **byte-identical** after every one of the four changes, and
+the full suite is unchanged at 54 tests.
+
+One accuracy experiment was run and **rejected**: building the coarse levels from
+the *full-resolution* cloud instead of the progressively thinned one (an
+"equivalent" sampling that gives each coarse voxel more raw returns). It is not
+neutral - median translation error 2.47 -> 2.82 mm over the 96 cases, with the
+corridor cases 197 -> 1152 mm - so the progressive thinning stays. The
+observation worth keeping is that map *sampling* choices move accuracy by an
+order of magnitude on degenerate scenes: the map build is cheap to experiment
+with, and it is not where the remaining accuracy budget should be spent blindly.
+
+### 25.5 Three contract notes
+
+* **Smoothed images are defined where their mask is positive** (and are 0
+  elsewhere). That was already true for every consumer; it is now written down on
+  `Voxel::bump_smoothed` / `intensity_smoothed`, and the reference-convolution
+  test checks that domain explicitly.
+* **`PipelineTiming::map_build_ms` is now the wall clock of the whole target-side
+  pool** (levels + cylinders + plane index + metric index), and the per-stage
+  fields are durations of jobs *inside* it, so they overlap and must not be summed
+  into it. In the one-shot path `align()` no longer adds `metrics_ms` a second
+  time.
+* **`VoxelMap::numVoxels()` counts fewer voxels for a batch-only map** (the
+  unobservable ones are not created). `numObservedVoxels()`, i.e. everything the
+  pipeline reports, is unchanged.
+
+### 25.6 What is left
+
+* The k-NN tree build (`NearestNeighborIndex::build`, 6-45 ms) is still
+  single-threaded: a recursive median split is sequential per node, and making it
+  a level-synchronous build is a self-contained piece of work with its own
+  determinism argument.
+* `VoxelMap::entries_` is a `std::unordered_map` with node-per-voxel allocation.
+  A flat open-addressing map (abseil / tsl::robin_map style) would cut the
+  remaining hash traffic, but the solver holds `const Voxel*` across calls, so the
+  value type has to move to stable arena storage first - not a drop-in.
+* The hostile-cloud case is now 282 ms, of which the remaining bulk is genuine
+  per-voxel geometry work on ~150 k voxels. A cap on the number of map voxels per
+  unit volume (an occupancy prior) would cut it further but changes what the map
+  contains, so it is a product decision, not an optimisation.

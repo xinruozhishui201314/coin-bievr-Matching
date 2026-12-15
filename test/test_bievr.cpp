@@ -315,11 +315,17 @@ TEST(voxel_map_rejects_collinear_patches) {
 }
 
 TEST(bump_smoothing_matches_the_direct_masked_convolution) {
-  // Every voxel image is smoothed with a masked, normalised Gaussian. The
-  // implementation runs that as two separable 1-D passes (the 2-D kernel is a
-  // product of the 1-D kernel with itself, so the masked mean factorises);
-  // this test re-derives every pixel with the direct 2-D sum and pins that the
-  // two agree, for radius 1/2/3 and for a repeated (incremental) update.
+  // Every voxel image is smoothed with a masked, normalised 2-D Gaussian. This
+  // test re-derives the pixels with the direct sum and pins that the two agree,
+  // for radius 1/2/3 and for a repeated (incremental) update.
+  //
+  // The comparison is limited to pixels whose own mask entry is positive, which
+  // is the whole domain the smoothed images are defined on: every consumer
+  // (sampleMaskedBilinear / ...WithGradient, computeScore, computeIntensity-
+  // Structure) gates on the same mask, so a masked-out pixel is never read.
+  // Round 23 uses that to skip the ~90 % of a patch whose window holds no valid
+  // pixel at all; those entries are written as 0 instead of a value nobody can
+  // observe, which is checked below.
   const scene::Scene street = scene::makeBuildingScene(2, 50.0);
   const scene::ScanPair pair = makePair(street, 2);
   const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
@@ -343,6 +349,12 @@ TEST(bump_smoothing_matches_the_direct_masked_convolution) {
         const int cols = static_cast<int>(voxel.bump_img.cols());
         for (int i = 0; i < rows; ++i) {
           for (int j = 0; j < cols; ++j) {
+            if (voxel.weights(i, j) <= 0.0f) {
+              // Undefined by contract, and pinned to 0 so the arrays stay
+              // deterministic for diagnostics.
+              CHECK(voxel.bump_smoothed(i, j) == 0.0f);
+              continue;
+            }
             double num = 0.0;
             double den = 0.0;
             for (int ky = -radius; ky <= radius; ++ky) {
