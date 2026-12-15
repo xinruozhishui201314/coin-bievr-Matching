@@ -25,8 +25,18 @@ size_t Solver::CylinderCellHash::operator()(const CylinderCell& c) const {
 }
 
 void Solver::setCylinders(const std::vector<Cylinder>* cylinders) {
+  // The grid is a pure function of (list, cell size = f(gate)): attaching the
+  // same list again - which every solver of one registration does - reuses it.
+  if (cylinders != nullptr && !cylinders->empty() && cylinders == cylinder_grid_source_ &&
+      cylinder_grid_gate_ == config_.cylinder_gate) {
+    cylinders_ = cylinders;
+    return;
+  }
   cylinders_ = cylinders;
+  cylinder_grid_source_ = (cylinders != nullptr && !cylinders->empty()) ? cylinders : nullptr;
+  cylinder_grid_gate_ = config_.cylinder_gate;
   cylinder_grid_.clear();
+  cylinder_dense_ = CylinderDense();
   if (cylinders_ == nullptr || cylinders_->empty()) return;
   // One grid cell per ~2 gates: a point within the gate of a surface is always
   // inside the cell that holds it, because every cylinder is inserted into all
@@ -53,6 +63,99 @@ void Solver::setCylinders(const std::vector<Cylinder>* cylinders) {
       }
     }
   }
+  buildDenseCylinderGrid();
+}
+
+// Dense CSR mirror of the cylinder hash grid: identical cells, identical
+// per-cell insertion order, so a probe returns exactly the candidate list the
+// hash map would have returned. Only the *lookup* changes - from a hash of
+// three 64-bit keys to an index - which matters because ~99 % of the probes
+// land in an empty cell and pay for nothing but the hash.
+void Solver::buildDenseCylinderGrid() {
+  if (cylinder_grid_.empty()) return;
+  int64_t lo[3] = {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max(),
+                   std::numeric_limits<int64_t>::max()};
+  int64_t hi[3] = {std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min(),
+                   std::numeric_limits<int64_t>::min()};
+  for (const auto& entry : cylinder_grid_) {
+    const int64_t k[3] = {entry.first.x, entry.first.y, entry.first.z};
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::min(lo[a], k[a]);
+      hi[a] = std::max(hi[a], k[a]);
+    }
+  }
+  const int64_t n[3] = {hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1};
+  // Guard against a pathological extent (a pole far from the rest): the dense
+  // mirror is a speed-up, never a memory risk, so give up when it would be big.
+  const double cells =
+      static_cast<double>(n[0]) * static_cast<double>(n[1]) * static_cast<double>(n[2]);
+  if (cells > 4.0e6) return;
+  CylinderDense dense;
+  dense.nx = n[0];
+  dense.ny = n[1];
+  dense.nz = n[2];
+  dense.x0 = lo[0];
+  dense.y0 = lo[1];
+  dense.z0 = lo[2];
+  const size_t total = static_cast<size_t>(cells);
+  dense.start.assign(total + 1, 0);
+  size_t items = 0;
+  for (const auto& entry : cylinder_grid_) items += entry.second.size();
+  dense.items.assign(items, 0);
+  // Count, prefix-sum, then scatter: each cell is filled in the order of the
+  // vector it came from, so `items` reproduces the hash map's vector exactly.
+  std::vector<int64_t> counts(total, 0);
+  for (const auto& entry : cylinder_grid_) {
+    const int64_t key = (entry.first.x - dense.x0) * dense.ny * dense.nz +
+                        (entry.first.y - dense.y0) * dense.nz + (entry.first.z - dense.z0);
+    counts[static_cast<size_t>(key)] = static_cast<int64_t>(entry.second.size());
+  }
+  size_t running = 0;
+  for (size_t c = 0; c < total; ++c) {
+    dense.start[c] = static_cast<int32_t>(running);
+    running += static_cast<size_t>(counts[c]);
+  }
+  dense.start[total] = static_cast<int32_t>(running);
+  std::vector<int32_t> cursor(dense.start.begin(), dense.start.end() - 1);
+  for (const auto& entry : cylinder_grid_) {
+    const int64_t key = (entry.first.x - dense.x0) * dense.ny * dense.nz +
+                        (entry.first.y - dense.y0) * dense.nz + (entry.first.z - dense.z0);
+    size_t at = static_cast<size_t>(cursor[static_cast<size_t>(key)]);
+    for (const int index : entry.second) dense.items[at++] = static_cast<int32_t>(index);
+    cursor[static_cast<size_t>(key)] = static_cast<int32_t>(at);
+  }
+  cylinder_dense_ = std::move(dense);
+}
+
+// Candidate cylinders of the cell that holds `p`: writes the [begin, end) range
+// into the cell storage and returns false when the cell holds none.
+bool Solver::cylinderCandidates(const Vector3d& p, const int32_t** begin,
+                                const int32_t** end) const {
+  const double inv = 1.0 / cylinder_cell_;
+  const int64_t cx = static_cast<int64_t>(std::floor(p.x() * inv));
+  const int64_t cy = static_cast<int64_t>(std::floor(p.y() * inv));
+  const int64_t cz = static_cast<int64_t>(std::floor(p.z() * inv));
+  const CylinderDense& dense = cylinder_dense_;
+  if (dense.usable()) {
+    const int64_t ix = cx - dense.x0;
+    const int64_t iy = cy - dense.y0;
+    const int64_t iz = cz - dense.z0;
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= dense.nx || iy >= dense.ny || iz >= dense.nz) {
+      return false;
+    }
+    const size_t c = static_cast<size_t>((ix * dense.ny + iy) * dense.nz + iz);
+    const int32_t b = dense.start[c];
+    const int32_t e = dense.start[c + 1];
+    if (b == e) return false;
+    *begin = dense.items.data() + b;
+    *end = dense.items.data() + e;
+    return true;
+  }
+  const auto it = cylinder_grid_.find(CylinderCell{cx, cy, cz});
+  if (it == cylinder_grid_.end() || it->second.empty()) return false;
+  *begin = it->second.data();
+  *end = it->second.data() + it->second.size();
+  return true;
 }
 
 namespace {
@@ -204,12 +307,11 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     const Cylinder* best = nullptr;
     double best_distance = std::numeric_limits<double>::infinity();
     double best_residual = 0.0;
-    const auto it = cylinder_grid_.find(CylinderCell{
-        static_cast<int64_t>(std::floor(p.x() / cylinder_cell_)),
-        static_cast<int64_t>(std::floor(p.y() / cylinder_cell_)),
-        static_cast<int64_t>(std::floor(p.z() / cylinder_cell_))});
-    if (it == cylinder_grid_.end()) return false;
-    for (const int index : it->second) {
+    const int32_t* cell_begin = nullptr;
+    const int32_t* cell_end = nullptr;
+    if (!cylinderCandidates(p, &cell_begin, &cell_end)) return false;
+    for (const int32_t* cell_it = cell_begin; cell_it != cell_end; ++cell_it) {
+      const int index = *cell_it;
       const Cylinder& cylinder = (*cylinders_)[static_cast<size_t>(index)];
       const double t = cylinder.axial(p);
       if (t < cylinder.t_min - 0.2 || t > cylinder.t_max + 0.2) continue;

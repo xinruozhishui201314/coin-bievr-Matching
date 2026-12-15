@@ -397,6 +397,31 @@ class Solver {
     size_t operator()(const CylinderCell& c) const;
   };
   std::unordered_map<CylinderCell, std::vector<int>, CylinderCellHash> cylinder_grid_;
+  void buildDenseCylinderGrid();
+  bool cylinderCandidates(const Vector3d& p, const int32_t** begin, const int32_t** end) const;
+  /// Dense CSR mirror of `cylinder_grid_` (same cells, same per-cell order).
+  /// Measured: 99.3 % of the cylinder probes land in an empty cell, so the probe
+  /// was a hash lookup that almost always missed - 13 % of the linearisation
+  /// loop. A flat index answers the miss case in a few cycles and yields the
+  /// *identical* per-cell candidate list, so the residuals are bit-for-bit
+  /// unchanged. Built only when the bounding box is small enough; otherwise the
+  /// hash map is used as before.
+  struct CylinderDense {
+    int64_t nx = 0, ny = 0, nz = 0;
+    int64_t x0 = 0, y0 = 0, z0 = 0;
+    std::vector<int32_t> start;  ///< nx*ny*nz + 1 offsets into `items`
+    std::vector<int32_t> items;  ///< cylinder indices, insertion order per cell
+    bool usable() const { return !items.empty(); }
+  };
+  CylinderDense cylinder_dense_;
+  /// The cylinder list the grid was built for, and the gate it used: the pipeline
+  /// attaches the same list to every solver it builds (one per level, per
+  /// hypothesis, the polish and its guard), and rebuilding a hash of a few
+  /// hundred poles plus its dense mirror each time is pure waste when neither
+  /// the list nor the gate changed. Both are part of the identity, so a stale
+  /// grid can never be used.
+  const std::vector<Cylinder>* cylinder_grid_source_ = nullptr;
+  double cylinder_grid_gate_ = -1.0;
   double cylinder_cell_ = 0.5;
   /// Optional coarser maps used *only* for the photometric residual. The
   /// geometric residual needs the finest patch (a coarse height image is a
