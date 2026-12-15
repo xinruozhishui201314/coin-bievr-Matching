@@ -165,6 +165,11 @@ struct PipelineConfig {
   /// residual (unbiased, surface-aligned) and a constraint in a direction
   /// (radial) that a strip's patch cannot express. Off on sparse/small clouds
   /// where no cylinder reaches the extraction gates.
+  /// Also a *frame-side* switch: a handle built with the models honours
+  /// `false` per frame (see Registration::setUseCylinders and docs/REVIEW.md 27).
+  /// Measured cost of leaving it on: 12-25 % of a frame on clouds with poles and
+  /// pipes, 0 % on clouds without; 5-25 % of the one-off build, because the
+  /// extraction scans the cloud even when it accepts nothing.
   bool use_cylinders = true;
   /// Weight of the point-to-cylinder term. 0.5 rather than 1.0 because the fitted
   /// radius is systematically ~5 % small (a one-sided arc plus *range* noise
@@ -518,6 +523,10 @@ class PreparedMap {
   const PipelineConfig& config() const;
   /// Pyramid levels actually built (after the extent clamp).
   int numLevels() const;
+  /// Cylinder models the handle carries (0 when it was built with
+  /// `use_cylinders = false`, or when the cloud held none). A frame may still
+  /// switch them off for itself (Registration::setUseCylinders).
+  int numCylinders() const;
   /// One-off cost: map_build_ms, cylinders_ms, point_planes_ms, metrics_ms (the
   /// metric k-NN index). Everything else in PipelineTiming is per-frame.
   const PipelineTiming& buildTiming() const;

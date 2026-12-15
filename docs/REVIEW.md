@@ -3230,3 +3230,178 @@ of the last evaluation - a change to the linearisation contract, not a cache twe
    machine with spare cores, 26.5b is already written and bit-identical, and it
    becomes a real win as soon as one solve no longer saturates the machine (more
    cores, or a cheaper per-point loop).
+
+## 27. Round 25: "turn the cylinders off and use only COIN-BIEVR" - a switch, and the measurement
+
+### 27.0 The question and the answer up front
+
+The request was a configuration path that disables cylinder clustering so that only
+the COIN-BIEVR machinery runs, plus an honest answer to whether that "greatly
+reduces the cost". The answer is **no, not greatly**: on clouds that contain poles and
+pipes it is worth **12-30 % of a frame** (rt, median -18 %) and **2-19 % of the
+one-off map build**, and 0 % on a cloud that has none. The expensive extra model in
+this pipeline is not the cylinders at all - it is the **k-NN plane** (27.2), and
+dropping *that* as well is where the real 30-50 % lives, at a much higher accuracy
+price on degenerate scenes. Both switches now exist and both are documented; the
+recommendation is in 27.5.
+
+### 27.1 What "only COIN-BIEVR" means here, and a real bug it exposed
+
+The pipeline carries three correspondence models on top of the COIN-BIEVR voxel
+images (height/intensity bumps + voxel plane fallback + intensity term):
+
+| model | index built with the map | per-point cost |
+|---|---|---|
+| target cylinders (absolute residual) | yes (`extractCylinders`) | one axial+radial probe |
+| source cylinders (radius-ratio residual) | no - per frame | one extraction per frame |
+| k-NN plane (per-point patch) | yes (`PointPlaneIndex`) | one k-NN query + plane fit |
+
+So "cylinders off" is `use_cylinders = false` (+ `use_source_cylinders = false`),
+and "pure COIN-BIEVR" is those two plus `use_point_planes = false`.
+
+**The switch was not honest, and that is the code change of this round.**
+
+1. `registerToMap()` built `cylinder_ptr` from the handle unconditionally. A map
+   prepared with the models handed them to every solver whatever the per-frame
+   config said, so `use_cylinders = false` on an existing handle was a **no-op**.
+   Measured before the fix: park/1 frame 132.6 ms off vs 135.7 ms on, identical
+   pose, `num_cylinders = 2` either way. `cylinder_ptr` is now
+   `(!config.use_cylinders || cylinders.empty()) ? nullptr : &cylinders`
+   (`src/bievr_pipeline.cpp`, ~632), and `result.num_cylinders` /
+   `cylinder_points` report what the *frame* used, not what the handle carries.
+2. The same bug in the plane model: `make_solver_config()` set
+   `point_plane_weight` from `point_plane_weight`/`pp_max_voxel` only, so
+   `use_point_planes = false` was a build-side switch as well (the index was not
+   built, but an index-carrying map ignored the flag). Now gated on
+   `config.use_point_planes` (~699).
+3. Added `PreparedMap::numCylinders()` (the diagnostics had no way to ask what the
+   handle holds) and the API setters `Registration::setUseCylinders`,
+   `setUseSourceCylinders`, `setUsePointPlanes` with the measured trade-off in
+   their doc comments.
+
+Semantics worth stating plainly, because they are two different switches under one
+flag: `use_cylinders` is *map-affecting* (it is hashed into the prepared-map
+signature), so setting it on a `Registration` rebuilds the prepared target - which is
+what makes the build-side saving real. `registerToMap()`'s per-frame
+`PipelineConfig` argument is authoritative for the frame regardless of what the
+handle carries, which is what lets one map serve both modes (and what the new test
+pins). Both are supported; they answer different questions.
+
+Nothing moved for the existing configurations: a 96-case fingerprint (6 scenes x
+4 seeds x 2 presets x 2 poses, `te`/`re`/valid/converged/pose/cost/effective
+points/iterations/ratio and all seven model diagnostics) is **bit-identical**
+before and after the change, and two new tests pin the behaviour:
+
+- `use_cylinders_is_a_per_frame_switch_on_a_cylinder_map`: a disabled frame on a
+  cylinder map must be *bit-identical* to a frame on a map built without the
+  models (same pyramid, so the only difference is the models), and must report
+  zero cylinder points / zero source cylinders / zero matches.
+- `point_plane_switch_is_per_frame_and_keeps_the_other_terms`: with the k-NN plane
+  off the voxel terms still carry the solve (5 cm from a 30 cm prior).
+
+56/56 tests pass.
+
+### 27.2 The cost of each model, one linearisation at a time
+
+A frame-to-frame comparison cannot answer "what does the model cost", because
+removing a term changes the trajectory and therefore the iteration count (27.3
+shows a case where "faster" mode does 33 % more iterations and takes 78 % longer).
+The controlled measurement is one linearisation: Balanced preset, `num_levels = 1`,
+`max_iterations = 1`, no polish, no search, no metrics, 20 k source cap, min of 9
+interleaved samples.
+
+| scene | full | no cylinders | delta | pure voxel | delta | effective points |
+|---|---|---|---|---|---|---|
+| park/1 | 26.51 ms | 18.31 ms | -31 % | 9.62 ms | -64 % | 6370 |
+| park/5 | 29.14 ms | 22.16 ms | -24 % | 14.18 ms | -51 % | 10984 |
+| grove/5 | 42.88 ms | 31.29 ms | -27 % | 20.59 ms | -52 % | 10120 |
+| industrial/5 | 23.76 ms | 18.43 ms | -22 % | 11.91 ms | -50 % | 7238 |
+| corridor/2 (no cylinders) | 19.89 ms | 19.59 ms | -2 % | 12.93 ms | -35 % | 12856 |
+
+Read it in two steps. full -> no-cyl removes the per-frame **source extraction**
+(round 23 profiling: 6 ms on park/1, 19 ms on park/5) plus the per-point probe
+(2-5 ms); the corridor row, which has no cylinder to find, is the control: -2 %,
+i.e. the model really is free when the geometry has none. no-cyl -> pure voxel
+removes the **k-NN plane**, and it is worth 8-14 ms per pass, 2-4x the cylinder
+probe. The k-NN plane is the single most expensive model in the pipeline - which is
+consistent with round 24's intra-loop shares (k-NN 21-22 %, cylinders 14-17 %).
+
+### 27.3 End to end, per scene (rt preset)
+
+`kRealtime`, 2 threads, min of 15 interleaved samples per mode over 3 seeds,
+`te` = median over the seeds, 0.3 m / 2 deg prior (a realistic frame-to-map start;
+a 5 m / 12 deg offset puts every scene in the wrong basin and measures nothing).
+
+| case | build full | build no-cyl | delta | frame full | frame no-cyl | delta | frame voxel | delta | te full | te no-cyl | te voxel |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| park/1 | 39.2 | 31.7 | -19 % | 87.2 | 66.0 | -24 % | 39.9 | -54 % | 6.59 | 7.83 | 4.23 |
+| park/5 | 123.6 | 120.9 | -2 % | 100.6 | 88.6 | -12 % | 71.8 | -29 % | 3.78 | 6.46 | 10.44 |
+| grove/1 | 55.5 | 45.9 | -17 % | 118.1 | 82.6 | -30 % | 57.2 | -52 % | 2.25 | 2.78 | 3.05 |
+| grove/5 | 169.3 | 153.8 | -9 % | 143.9 | 124.2 | -14 % | 83.7 | -42 % | 1.74 | 2.32 | 2.37 |
+| industrial/5 | 106.4 | 92.8 | -13 % | 75.3 | 60.5 | -20 % | 51.5 | -32 % | 2.66 | 2.66 | 1.62 |
+| building/2 | 107.4 | 100.4 | -6 % | 102.9 | 84.8 | -18 % | 62.7 | -39 % | 1.64 | 1.58 | 1.97 |
+| corridor/2 | 62.0 | 52.0 | -16 % | 59.2 | 60.2 | +2 % | 62.3 | +5 % | 243.76 | 243.76 | 355.91 |
+| degenerate/2 | 67.0 | 55.1 | -18 % | 84.7 | 73.4 | -13 % | 69.3 | -18 % | 354.51 | 336.30 | 398.45 |
+
+The `acc` preset (`kAccurate`, same protocol, frame times are 5-10x longer and the
+noise floor is +-10-15 %; iterations full/no-cyl/voxel in the last column):
+
+| case | build full/no-cyl/voxel | frame full / no-cyl / voxel | delta no-cyl | delta voxel | te full / no-cyl / voxel | iterations |
+|---|---|---|---|---|---|---|
+| park/1 | 50.1 / 44.5 / 42.0 | 568 / 338 / 156 | -41 % | -72 % | 3.95 / 4.31 / 3.75 | 40 / 21 / 14 |
+| park/5 | 212.1 / 187.6 / 166.8 | 535 / 954 / 543 | **+78 %** | +2 % | 4.17 / 4.63 / 4.57 | 33 / 44 / 38 |
+| grove/1 | 75.2 / 69.3 / 61.4 | 619 / 505 / 262 | -18 % | -58 % | 2.10 / 2.15 / 2.09 | 18 / 23 / 21 |
+| grove/5 | 290.2 / 255.1 / 236.2 | 1040 / 1000 / 456 | -4 % | -56 % | 0.73 / 0.51 / 1.48 | 26 / 15 / 13 |
+| industrial/5 | 223.6 / 222.1 / 202.0 | 347 / 330 / 264 | -5 % | -24 % | 0.99 / 0.95 / 0.49 | 40 / 40 / 19 |
+| building/2 | 122.6 / 112.7 / 107.0 | 959 / 794 / 669 | -17 % | -30 % | 0.98 / 1.04 / 1.16 | 46 / 38 / 45 |
+| corridor/2 | 112.4 / 107.8 / 100.4 | 492 / 481 / 234 | -2 % | -52 % | 460.4 / 460.4 / 144.5 | 51 / 51 / 35 |
+| degenerate/2 | 90.6 / 76.9 / 73.2 | 416 / 436 / 230 | +5 % | -45 % | 63.8 / 164.3 / 325.6 | 50 / 42 / 28 |
+
+The park/5 "+78 %" is the trajectory effect in its purest form: without the
+cylinders that frame needs 44 iterations instead of 33, and 44/33 = 1.33 already
+explains most of it. It is *not* a cost of the absent model - it is the model having
+changed the path. On the rt preset the iteration counts are close enough that the
+fixed savings dominate and the -12...-30 % range is stable.
+
+### 27.4 Accuracy is the price, and it is scene-dependent
+
+Cylinders were introduced for a reason (section 8): a pole is a narrow strip whose
+plane patch is offset from the true surface by roughly the radius, so the cylinder
+residual removes a bias the voxel/plane terms cannot. The measurement agrees:
+
+- **pole/trunk scenes** - park/5 3.78 -> 6.46 mm (rt), park/1 6.59 -> 7.83 mm,
+  grove/5 1.74 -> 2.32 mm; on `acc` grove/5 *improves* to 0.51 mm (a different
+  minimum, not a better model).
+- **structures with few cylinders** - industrial, building: unchanged or -0.1 mm.
+- **degenerate scenes** - corridor is 243.76 mm with and without (the k-NN plane is
+  what carries it: pure voxel goes 355.91 rt / 144.47 acc, i.e. the switch flips the
+  basin); field 354 -> 336 (rt) but 63.8 -> 164.3 (acc) with rotations 1.36 vs
+  1.55 deg and 1/3 valid either way - these scenes are the reason the validity gate
+  is strict, not evidence about the model.
+- **pure voxel** is genuinely surprising on planar-rich scenes: park/1 4.23 mm and
+  industrial 1.62 mm are *better* than full, because the k-NN plane's own
+  offset/noise cancels worse than the voxel integration does. It is only the
+  non-planar/degenerate scenes where it breaks.
+
+None of these differences change the ranking of the scenes; they change the
+millimetres, and on a pole field a centimetre is the difference between "locked" and
+"drifting".
+
+### 27.5 Verdict and recommendation
+
+1. **"Only COIN-BIEVR" is not a large saving on this pipeline.** Turning the
+   cylinders off is worth 12-30 % of a frame (rt median 18 %) and 2-19 % of the
+   build; the build saving only exists because the extraction scans the cloud, not
+   because of anything it accepts (grove/5: 39 cylinders found, build -9 %).
+2. **The k-NN plane is the expensive model**, 2-4x the cylinder probe per
+   linearisation, and it is also what keeps the degenerate scenes alive. Dropping
+   *it* (pure voxel) gives the -30...-54 % (rt) / -24...-72 % (acc) that the request
+   was hoping for, at the cost of corridor and the degenerate field flipping basins.
+3. So the two switches are independent and should be chosen by scene class, not
+   globally: keep the k-NN plane wherever the geometry is not planar (corridors,
+   facades with few correspondences), and consider the pure-voxel mode for
+   planar-rich industrial/indoor scenes where it measured *faster and more
+   accurate*. If latency is the actual goal, the levers with head-room remain the
+   sweep/refine budget and the pose-consistent k-NN cache (26.6), not the cylinder
+   model - the model is 14-17 % of the loop and it is buying real accuracy on the
+   scenes that need it.

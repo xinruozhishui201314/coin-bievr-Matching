@@ -983,6 +983,96 @@ TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
   CHECK_NEAR(a.error.rotation_deg, b.error.rotation_deg, 1e-9);
 }
 
+TEST(use_cylinders_is_a_per_frame_switch_on_a_cylinder_map) {
+  // `use_cylinders` used to be read only when the *map* was built: a handle that
+  // carried the models handed them to every solver whatever the per-frame config
+  // said, so the model could not be turned off for one frame (and one map could
+  // not be used to A/B the term). It is now honoured on both halves. The strong
+  // assertion is that switching it off on a cylinder map gives *bit-identical*
+  // results to running on a map that was built without the models at all - the
+  // voxel pyramid is the same object either way, so anything else would mean the
+  // disabled frame still saw the models.
+  const scene::Scene field = scene::makeParkScene(1, 36.0);
+  const scene::ScanPair pair = makePair(field, 5);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+
+  bievr::PipelineConfig on;
+  on.max_threads = 2;
+  bievr::PipelineConfig off = on;
+  off.use_cylinders = false;
+
+  // A 0.3 m / 2 deg prior, i.e. a normal frame-to-map start.
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.3, 0.15, 0.06);
+  guess.linear() = guess.linear() * Eigen::AngleAxisd(2.0 * M_PI / 180.0,
+                                                      Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+  const bievr::PreparedMap with_models = bievr::prepareMap(target, &ti, on);
+  const bievr::PreparedMap without_models = bievr::prepareMap(target, &ti, off);
+  CHECK(with_models.numCylinders() > 0);
+  CHECK(without_models.numCylinders() == 0);
+  CHECK(with_models.signature() != without_models.signature());
+
+  const bievr::PipelineResult r_on = bievr::registerToMap(with_models, source, &si, guess, on);
+  const bievr::PipelineResult r_off = bievr::registerToMap(with_models, source, &si, guess, off);
+  const bievr::PipelineResult r_off_map = bievr::registerToMap(without_models, source, &si, guess, off);
+
+  // 1) The disabled frame does no cylinder work at all ...
+  CHECK(r_off.num_cylinders == 0);
+  CHECK(r_off.cylinder_points == 0);
+  CHECK(r_off.num_source_cylinders == 0);
+  CHECK(r_off.cylinder_matches == 0);
+  CHECK(r_off.relative_cylinder_points == 0);
+  CHECK_NEAR(r_off.source_cylinder_ms, 0.0, 1e-12);
+  CHECK_NEAR(r_off.timing.source_cylinders_ms, 0.0, 1e-12);
+  // ... while the enabled frame does.
+  CHECK(r_on.num_cylinders > 0);
+  CHECK(r_on.cylinder_points > 0);
+
+  // 2) ... and is indistinguishable from a map that never had the models.
+  CHECK(r_off.T.matrix() == r_off_map.T.matrix());
+  CHECK(r_off.final_cost == r_off_map.final_cost);
+  CHECK(r_off.effective_points == r_off_map.effective_points);
+  CHECK(r_off.iterations == r_off_map.iterations);
+
+  // 3) The term is not decorative: on this pole-dominated scene it moves the pose.
+  CHECK((r_on.T.translation() - r_off.T.translation()).norm() > 1e-6);
+  CHECK(r_on.valid || r_off.valid);
+}
+
+TEST(point_plane_switch_is_per_frame_and_keeps_the_other_terms) {
+  // The k-NN plane index is built with the map (cheap), but the *term* is a
+  // per-frame decision: with the switch off the solver must fall back to the
+  // voxel plane, which is what carries a scene without poles.
+  const scene::Scene bldg = scene::makeBuildingScene(2, 45.0);
+  const scene::ScanPair pair = makePair(bldg, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig on;
+  on.max_threads = 2;
+  on.use_cylinders = false;  // isolate the plane term
+  bievr::PipelineConfig off = on;
+  off.use_point_planes = false;
+
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.3, 0.1, 0.05);
+  const bievr::PreparedMap prepared = bievr::prepareMap(target, &ti, on);
+  const bievr::PipelineResult r_on = bievr::registerToMap(prepared, source, &si, guess, on);
+  const bievr::PipelineResult r_off = bievr::registerToMap(prepared, source, &si, guess, off);
+  CHECK(r_on.point_plane_points > 0);
+  CHECK(r_off.point_plane_points == 0);
+  CHECK(r_off.valid);            // the voxel terms carry the solve on their own
+  CHECK(r_off.effective_points > 0);
+  const LocalError err = errorOf(r_off.T, pair.T_target_source);
+  CHECK(err.translation < 0.050);  // 5 cm, i.e. the prior is actually refined
+}
+
+
 
 // ---------------------------------------------------------------------------
 // Round 9: per-point (k-NN) planes and source-side cylinders

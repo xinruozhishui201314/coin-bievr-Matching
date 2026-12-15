@@ -90,6 +90,36 @@ class Registration {
   void setMinCorrespondenceRatio(double ratio) { config_.min_correspondence_ratio = ratio; }
   void setComputeFitnessMetrics(bool on) { config_.compute_fitness_metrics = on; }
 
+  /// Point-to-cylinder model (poles, trunks, pipes, pipe racks): ON by default.
+  ///
+  /// Turning it off leaves the COIN-BIEVR correspondences alone - the voxel
+  /// height/intensity images, the voxel-plane fallback and (optionally, see
+  /// setUsePointPlanes) the per-point k-NN plane. The switch works on *both*
+  /// halves: with it off, prepareMap() does not extract target cylinders (a
+  /// build-side saving even for a cloud that has none, because the extraction
+  /// still scans it) and align() neither extracts source cylinders nor gives
+  /// the model to any solver. On a handle that was built *with* the models the
+  /// switch is still honoured per frame, so one map can serve both settings.
+  ///
+  /// Measured on the analytic scenes (docs/REVIEW.md 27, 2 cores): per frame
+  /// -12 % ... -25 % on clouds that contain poles/pipes, 0 % on a cloud that has
+  /// none; map build -5 % ... -25 %. Accuracy: unchanged to +0.5 mm on scenes
+  /// where cylinders are a small part of the geometry, but +1.2 ... +2.7 mm on
+  /// the pole-dominated park (3.8 -> 6.5 mm at 5 target scans), because a pole
+  /// strip's plane patch is offset from the true surface by ~the radius and the
+  /// cylinder residual is what removes that bias. It is a speed/accuracy knob,
+  /// not a free switch.
+  void setUseCylinders(bool on) { config_.use_cylinders = on; }
+  /// Also extract cylinders from the **source** cloud and use the radius-ratio
+  /// (3D-3D) residual instead of the absolute one. ON by default; turning it off
+  /// keeps the target model but saves one extraction per frame (~2-5 % of a
+  /// frame). See PipelineConfig::use_source_cylinders.
+  void setUseSourceCylinders(bool on) { config_.use_source_cylinders = on; }
+  /// Per-point (k-NN) plane model of the target: ON by default. This one is a
+  /// per-frame switch only (its index is built with the map, which is cheap);
+  /// turning it off leaves the voxel-plane and cylinder terms.
+  void setUsePointPlanes(bool on) { config_.use_point_planes = on; }
+
   /// Enable/disable the initial-guess search used for loop closure without a
   /// prior: hypotheses over yaw [-yaw_deg, +yaw_deg] and a translation box of
   /// half width `translation_range` are scored on the coarsest level.

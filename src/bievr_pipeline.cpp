@@ -254,6 +254,7 @@ PreparedMap& PreparedMap::operator=(PreparedMap&&) noexcept = default;
 bool PreparedMap::empty() const { return impl_ == nullptr || impl_->levels.empty(); }
 const PipelineConfig& PreparedMap::config() const { return impl_->config; }
 int PreparedMap::numLevels() const { return impl_->num_levels; }
+int PreparedMap::numCylinders() const { return static_cast<int>(impl_->cylinders.size()); }
 const PipelineTiming& PreparedMap::buildTiming() const { return impl_->timing; }
 std::uint64_t PreparedMap::signature() const { return impl_->signature; }
 
@@ -622,7 +623,15 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   }
   const std::vector<Cylinder>* source_cylinder_ptr =
       source_cylinders.empty() ? nullptr : &source_cylinders;
-  const std::vector<Cylinder>* cylinder_ptr = cylinders.empty() ? nullptr : &cylinders;
+  // `use_cylinders` is a *frame-side* switch as well as a map-side one: a handle
+  // may carry the models (the extraction is part of the map and of its
+  // signature), but this frame only hands them to its solvers when the config
+  // says so. Without this line a per-frame `use_cylinders = false` was silently
+  // ignored on any map that had been built with the models, which made the
+  // cylinder model impossible to A/B on one map - and impossible to switch off
+  // for a frame that does not want it (docs/REVIEW.md 27).
+  const std::vector<Cylinder>* cylinder_ptr =
+      (!config.use_cylinders || cylinders.empty()) ? nullptr : &cylinders;
   const PointPlaneIndex* point_plane_ptr = point_planes.empty() ? nullptr : &point_planes;
   int cylinder_matches = 0;
   {
@@ -683,7 +692,11 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     const double pp_max_voxel = config.point_plane_max_voxel > 0.0
                                     ? config.point_plane_max_voxel
                                     : map_config.voxel_size * 1.01;
-    cfg.point_plane_weight = (level.voxel <= pp_max_voxel) ? config.point_plane_weight : 0.0;
+    // `use_point_planes` is a per-frame switch as well: the index is built with
+    // the map, but this frame only uses it when the config says so (same rule as
+    // `use_cylinders`, see docs/REVIEW.md 27).
+    cfg.point_plane_weight =
+        (config.use_point_planes && level.voxel <= pp_max_voxel) ? config.point_plane_weight : 0.0;
     cfg.point_plane_prefer = config.point_plane_prefer;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
@@ -984,7 +997,9 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   const std::vector<LevelReport>& best_reports = best.reports;
   const double best_cost = best.last.final_cost;
   result.hypothesis_costs = hypothesis_costs;
-  result.num_cylinders = static_cast<int>(cylinders.size());
+  // The models *this frame used*; 0 when the frame ran without them, even if the
+  // handle carries them (see the note at `cylinder_ptr`).
+  result.num_cylinders = static_cast<int>(cylinder_ptr != nullptr ? cylinders.size() : 0u);
   result.cylinder_ms = cylinder_ms;
   result.num_source_cylinders = static_cast<int>(source_cylinders.size());
   result.cylinder_matches = cylinder_matches;
@@ -993,8 +1008,10 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   result.num_point_planes = point_planes.numPlanesValid();
   result.point_plane_ms = point_plane_ms;
   result.point_plane_points = best_solver_result.point_plane_points;
-  if (!cylinders.empty()) {
+  if (cylinder_ptr != nullptr) {
     // How many of the finest level's source points land on a cylinder surface.
+    // Gated on the models *this frame used*, not on what the handle carries: a
+    // frame that switched the term off must not report cylinder points.
     const FrameLevel& fine_level = frames[0];
     const Matrix3X moved =
         (best.pose.linear() * fine_level.source).colwise() + best.pose.translation();
