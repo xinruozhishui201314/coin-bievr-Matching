@@ -3062,3 +3062,171 @@ with, and it is not where the remaining accuracy budget should be spent blindly.
   per-voxel geometry work on ~150 k voxels. A cap on the number of map voxels per
   unit volume (an occupancy prior) would cut it further but changes what the map
   contains, so it is a product decision, not an optimisation.
+
+## 26. Per-frame registration: from the profile down to the one thing that paid (round 24)
+
+Round 23 took the one-off map build down. This round targets the *per-frame* side,
+`registerToMap()`, with the same rule: an optimisation counts only if the 96-case
+fingerprint stays byte-identical, or if it moves accuracy in a *measured*,
+non-negative direction. The answer turned out to be the same as in round 23 - one
+clean win, three clean negative results - so the negative results are written down
+here with their numbers instead of being quietly dropped.
+
+### 26.1 How it was measured
+
+Two instruments, both temporary and both removed again:
+
+* **Per-probe counters and cycle buckets inside one linearisation.** `runChunk`
+  was instrumented with `rdtsc` buckets around the cylinder probe, the voxel
+  cascade, the k-NN plane query, the voxel-plane fallback, the photometric block
+  and the record replay, plus a hit counter for each. The counters are exact; the
+  buckets inflate every block by the cost of the two `rdtsc` reads around it
+  (20-40 cycles), so they are read as *shares*, never as absolute times.
+* **Ablation with the instrumented build removed again**: each term of the solver
+  disabled in turn, and `registerToMap` timed.
+
+Timing on this host has a **±10 % run-to-run floor**, so every number below is the
+median of 12 registrations per run, with the old and the new binary alternating in
+three rounds; per-case "change" compares the median of those three medians. Single
+`min`-of-3 numbers (as used in earlier rounds) were not good enough to separate
+this round's effect from the noise.
+
+### 26.2 What the profile says
+
+One registration on `park/1` (44 109 source points, realtime preset, 2 threads)
+performs ~15 full-cloud linearisation passes and ~2.5 M point-passes. Counted per
+pass:
+
+| probe | attempts | hits | share of the loop | note |
+|---|---|---|---|---|
+| point-to-cylinder | 2.53 M | 10 138 (0.4 %) | 13-17 % | 99.3 % of the probes land in an **empty** grid cell |
+| voxel cascade (one level) | 2.51 M | 113 k (4.5 %) | 16-21 % | a single `resolveFast` + masked bilinear |
+| per-point k-NN plane | 2.02 M | 108 k (5.3 %) | 19-22 % | KD-tree descent, ~50 % of them find no patch |
+| voxel-plane fallback | on every cascade miss | 522 k (20 %) | 2 % | the *cheap* term that carries most correspondences |
+| photometric | 269 k | - | ~1 % | and it *pays for itself*: disabling it made park/1 rt **slower** (85.2 vs 78.9 ms) |
+
+Three things follow, and they are what this round had to choose between:
+
+1. **The per-point work is dominated by probes that miss.** 96 % of cascade
+   lookups, 99.6 % of cylinder probes and 95 % of k-NN queries produce nothing.
+2. **The cheapest correspondence wins most often.** The voxel plane (`normal · (p
+   - c)`, no tree, no sampling) produces 20 % of the point-passes' matches for 2 %
+   of the loop - and it is the *fallback*, tried last.
+3. **A frame is two whole pyramids.** In all 96 fingerprint cases the sweep
+   refines 2 or 3 hypotheses, i.e. the direct pyramid plus at least one candidate
+   pyramid, and then a polish pass on the winner. That structure, not the map, is
+   the frame budget.
+
+### 26.3 What shipped: a dense CSR cylinder grid
+
+The cylinder probe runs once per point per pass, *before* the cascade (the
+priority is deliberate, see 15). Its spatial hash holds the poles of the scene, and
+the measurement above says the probe is almost always asking about a cell that
+holds no cylinder at all - so the whole probe was a hash of three 64-bit keys that
+missed, 13-17 % of the linearisation loop.
+
+`Solver` now keeps a **dense CSR mirror** of the same grid:
+
+* identical cell definition (`floor(p / cylinder_cell_)`), identical padding, so a
+  cell is either present with the same candidate list or absent;
+* the per-cell candidate vector is reproduced **in its original insertion order**
+  (count, prefix-sum, then scatter), so the "closest cylinder wins" tie-break sees
+  the same sequence - the residual is not merely close, it is the same double;
+* a flat index replaces the hash: three multiplies, a bounds test and two array
+  reads. Empty cell = two equal offsets = `false`, in a handful of cycles;
+* the bounding box is guarded (4 M cells): a pathological extent (one pole far
+  from the rest) falls back to the hash map instead of allocating a huge array.
+
+The grid is also **not rebuilt when the same cylinder list with the same gate is
+attached again** - the pipeline builds ~10 solvers per registration (one per level,
+per hypothesis, the polish and its guard) and every one of them used to rebuild the
+hash and (now) the mirror.
+
+Both changes are re-derivations, not approximations: 96/96 fingerprint cases
+byte-identical (poses, per-level costs, iteration counts, correspondence
+diagnostics), and the 54-test suite passes unchanged (7 434 613 checks).
+
+### 26.4 What it buys
+
+`registerToMap()` on a prepared map, 2 cores, median of 12 registrations per run,
+old and new alternating, three rounds (`/tmp/abb.cpp`, `park/1`/`park/5` use the
+park scene, `grove/7` the grove):
+
+| case | realtime before (medians) | realtime after | change |
+|---|---|---|---|
+| park/1 | 94.3 / 87.4 / 89.7 ms | 79.9 / 81.2 / 81.9 ms | **-9 %** |
+| park/5 | 124.6 / 120.6 / 126.7 ms | 114.2 / 114.7 / 117.5 ms | **-8 %** |
+| grove/7 | 160.7 / 158.7 / 168.9 ms | 152.2 / 156.5 / 150.9 ms | **-5 %** |
+
+Accurate preset (`min` of 6 registrations, two rounds - the 400-900 ms runs drift
+more than the 80-160 ms ones, so only the direction is claimed here):
+
+| case | acc before | acc after | change |
+|---|---|---|---|
+| park/1 | 551.5 ms | 529.6 ms | -4 % |
+| park/5 | 617.8 ms | 596.6 ms | -3 % |
+| grove/7 | 1113.8 ms | 1043.6 ms | -6 % |
+
+The gain is smaller than round 23's 1.7-3x because the target was different: a map
+build is a few big loops that can be made to do less work, a registration is 15
+passes of which ~54 % is three spatial probes that are already a hash lookup and a
+sampler. What is left of the cylinder probe is now a flat index; the cascade and
+the k-NN query are what remains, and 26.6 says why they were not touched this round.
+
+### 26.5 Three negative results (built, measured, reverted)
+
+**a) Sharing the per-point plane cache across a registration's solvers.** Each
+`Solver` owns the per-point memory of the k-NN planes, and a registration builds
+~15 of them, so the same source point was re-queried in every pass. The cache was
+hoisted into a per-level object shared by every solver of that level (identity:
+source array + target index, reset when either changes). Measured: `planeAt` calls
+went from 696 860 to 694 128 per four registrations (-0.4 %), wall time unchanged,
+and the *result changed* (`eff` 1979 -> 1986, iterations 19 -> 13): the planes are
+re-queried because the points really do move more than `point_plane_refresh`
+between passes, and the passes that hit the cache were the ones whose pose had
+barely moved - i.e. the ones where it did not matter. Reverted.
+
+**b) Running the sweep candidate's pyramid beside the direct pyramid.** The two
+pyramids are independent, and the fingerprint shows a candidate is refined in
+96/96 cases, so the second one was moved onto the second thread (`max_threads`
+split in half, `PipelineTiming` booked the overlapped block once). The fingerprint
+stayed **byte-identical** - a solve is chunk-ordered, so it produces the same bits
+at any thread count - but there was no speed-up: park/1 85.2 vs 79.9 ms, park/5
+106.7 vs 114.2 ms, grove/7 152.6 vs 152.2 ms. A single solve already saturates both
+cores (it is memory-bound long before it is thread-starved), so overlapping two of
+them only halves each one's thread budget. On an 8-core machine this would pay;
+on this host it cannot be demonstrated, and an undemonstrated win is not a win.
+Reverted (the patch is described here so it can be re-tried where the cores exist).
+
+**c) Remembering a *failed* k-NN lookup.** Only the points the cascade and the
+voxel plane both miss reach the k-NN term, and re-running its descent for them in
+every iteration is the single largest per-point cost of the linearisation. Caching
+"no patch here", under the same `point_plane_refresh` rule the successful case uses,
+gave the biggest speed-up of the whole round: park/1 rt 81.6 -> 59.3 ms (-27 %),
+grove/7 rt 149 -> 107 ms (-28 %), park/5 115 -> 107 ms. It also **lost accuracy**:
+corridor 108 -> 550 mm (rt) and 330 -> 738 mm (acc), building 1.23 -> 1.63 mm.
+The reason is structural - the first evaluation of a pass happens at the level's
+*entry* pose, where "no patch within `max_distance`" is a verdict about a pose that
+is still wrong, and reusing it for the rest of the pass keeps those points out of
+the problem for exactly the iterations that would have fixed them (iterations fell
+19 -> 13). Tightening the reuse lever tenfold (0.02 m) did not recover it
+(corridor 108 -> 550 mm again), which confirms the mechanism. Reverted; a
+*pose-consistent* version (invalidate the verdict when the pose, not the point, has
+moved) is the honest way to get this win, and it needs the solver to know the pose
+of the last evaluation - a change to the linearisation contract, not a cache tweak.
+
+### 26.6 What is left, in the order it should be attacked
+
+1. **The k-NN plane query, made pose-consistent** (26.5c). Worth 20-25 % of a
+   frame and it is blocked only by the invalidation rule; the fix is to compare
+   against the pose the verdict was taken at, not the point's displacement.
+2. **A dense mirror of the voxel map, for the cascade resolve.** The cascade is one
+   `resolveFast` per point per pass (16-21 % of the loop) over a hash of
+   `int64` cells. A dense `cell -> voxel` array over the map's bounding box (with
+   the same 4 M-cell guard and the same fallback) is the exact analogue of 26.3 for
+   the biggest remaining probe - but the map is a public class that `integrate()`
+   mutates, so the mirror needs an invalidation rule first.
+3. **The two-pyramid frame.** 96/96 cases pay for a full candidate pyramid; on a
+   machine with spare cores, 26.5b is already written and bit-identical, and it
+   becomes a real win as soon as one solve no longer saturates the machine (more
+   cores, or a cheaper per-point loop).
