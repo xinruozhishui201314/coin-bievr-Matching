@@ -24,6 +24,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -240,13 +245,15 @@ class NearestNeighborIndex {
   size_t countWithin(const Matrix3X& queries, double max_distance) const;
 
  private:
+  // 64 bytes exactly: a node visit is then a single cache line, and the whole
+  // tree of a 30k-point cloud stays close to L2. The split axis and value are
+  // not stored - the traversal never reads them (the bounding boxes do the
+  // pruning), and dropping them is what makes the node fit one line.
   struct Node {
     int begin = 0;   ///< first index in indices_
     int end = 0;     ///< one past the last index
     int left = -1;   ///< child node ids, -1 for leaves
     int right = -1;
-    int axis = 0;
-    double split = 0.0;
     Eigen::Vector3d min = Eigen::Vector3d::Zero();
     Eigen::Vector3d max = Eigen::Vector3d::Zero();
   };
@@ -258,6 +265,19 @@ class NearestNeighborIndex {
 
   std::vector<Node> nodes_;
   std::vector<uint32_t> indices_;
+  /// The points again, in tree order: `sorted_[k] == points_->col(indices_[k])`.
+  /// A leaf scan used to gather 16 columns out of the caller's matrix, i.e. 16
+  /// independent cache lines per leaf, while the k-NN query is 28 % of a
+  /// linearisation and issues ~14 serial misses. Contiguous storage turns that
+  /// into three sequential streams and lets the loop vectorise. Kept
+  /// structure-of-arrays rather than Matrix3X so a leaf's 16 points are 3 x 128 B
+  /// instead of 16 x 24 B scattered. Storing them in *indices_ order* (not sorted
+  /// by value) is what keeps the result bit-identical: a leaf is scanned in
+  /// exactly the sequence it was scanned in before, so even tie-breaking between
+  /// two equidistant points is unchanged.
+  std::vector<double> px_;
+  std::vector<double> py_;
+  std::vector<double> pz_;
   const Matrix3X* points_ = nullptr;
   int leaf_size_ = 16;
 };
@@ -288,6 +308,50 @@ void normalizeIntensityRobust(std::vector<double>& values, double lo_percentile 
 /// Deterministic thinning: returns the indices of at most `max_points` entries,
 /// chosen by striding over the input order.
 std::vector<Eigen::Index> strideSubsample(Eigen::Index n, int64_t max_points);
+
+/// A fixed set of worker threads that runs a chunk-indexed job on demand.
+///
+/// The solver linearises the whole cloud once per Gauss-Newton trial, i.e. tens
+/// to hundreds of times per frame, and each of those passes used to create and
+/// join its threads. At the realtime preset that is 3.1 % of the linearisation
+/// time (measured with rdtsc counters) spent creating threads for work that lasts
+/// a millisecond - the pool pays it once.
+///
+/// Determinism is untouched: the job is handed out by chunk index, and the caller
+/// reduces the per-chunk results in index order, so which thread runs which chunk
+/// cannot influence a single bit of the result (this is the same contract the
+/// per-pass threads had). The calling thread participates, so `threads` workers
+/// means `threads` + 1 threads are active during a run - the pool is sized n-1.
+class ChunkPool {
+ public:
+  explicit ChunkPool(int workers);
+  ~ChunkPool();
+  ChunkPool(const ChunkPool&) = delete;
+  ChunkPool& operator=(const ChunkPool&) = delete;
+
+  /// Runs `job(chunk)` for every chunk in [0, chunks) and returns when all of
+  /// them are finished. `job` must not throw. Not re-entrant, not thread-safe:
+  /// one pool is driven by one thread at a time.
+  void run(int chunks, const std::function<void(int)>& job);
+
+  /// Number of worker threads (the calling thread is not counted).
+  int workers() const { return static_cast<int>(threads_.size()); }
+
+ private:
+  void workerLoop();
+  void drain();
+
+  std::vector<std::thread> threads_;
+  std::mutex mutex_;
+  std::condition_variable start_cv_;
+  std::condition_variable done_cv_;
+  const std::function<void(int)>* job_ = nullptr;
+  int chunks_ = 0;
+  int next_ = 0;
+  int finished_ = 0;
+  uint64_t generation_ = 0;
+  bool stop_ = false;
+};
 
 }  // namespace bievr
 

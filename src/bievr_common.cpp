@@ -9,12 +9,93 @@
 namespace bievr {
 
 // ---------------------------------------------------------------------------
+// ChunkPool
+// ---------------------------------------------------------------------------
+
+ChunkPool::ChunkPool(int workers) {
+  threads_.reserve(static_cast<size_t>(std::max(1, workers)));
+  for (int i = 0; i < std::max(1, workers); ++i) {
+    threads_.emplace_back([this]() { workerLoop(); });
+  }
+}
+
+ChunkPool::~ChunkPool() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+    ++generation_;
+  }
+  start_cv_.notify_all();
+  for (std::thread& worker : threads_) {
+    if (worker.joinable()) worker.join();
+  }
+}
+
+void ChunkPool::workerLoop() {
+  uint64_t seen = 0;
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      start_cv_.wait(lock, [this, seen]() { return stop_ || generation_ != seen; });
+      if (stop_) return;
+      seen = generation_;
+    }
+    drain();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++finished_;
+    }
+    done_cv_.notify_all();
+  }
+}
+
+void ChunkPool::drain() {
+  while (true) {
+    int chunk = 0;
+    const std::function<void(int)>* job = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (next_ >= chunks_ || job_ == nullptr) return;
+      chunk = next_++;
+      job = job_;
+    }
+    (*job)(chunk);
+  }
+}
+
+void ChunkPool::run(int chunks, const std::function<void(int)>& job) {
+  if (chunks <= 0) return;
+  if (threads_.empty()) {
+    for (int c = 0; c < chunks; ++c) job(c);
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    job_ = &job;
+    chunks_ = chunks;
+    next_ = 0;
+    finished_ = 0;
+    ++generation_;
+  }
+  start_cv_.notify_all();
+  drain();
+  std::unique_lock<std::mutex> lock(mutex_);
+  done_cv_.wait(lock, [this]() { return finished_ == static_cast<int>(threads_.size()); });
+  job_ = nullptr;
+  chunks_ = 0;
+  next_ = 0;
+}
+
+// ---------------------------------------------------------------------------
 // NearestNeighborGrid
 // ---------------------------------------------------------------------------
 
 void NearestNeighborIndex::clear() {
   nodes_.clear();
   indices_.clear();
+  px_.clear();
+  py_.clear();
+  pz_.clear();
   points_ = nullptr;
 }
 
@@ -30,6 +111,17 @@ void NearestNeighborIndex::build(const Matrix3X& points, int leaf_size) {
   nodes_.reserve(static_cast<size_t>(2 * n / leaf_size_ + 8));
   buildRecursive(0, static_cast<int>(n));  // creates node 0 == root
   nodes_.shrink_to_fit();
+  // Materialise the tree order (one pass, once per build) so that a leaf scan is
+  // three sequential streams instead of 16 gathers.
+  px_.resize(static_cast<size_t>(n));
+  py_.resize(static_cast<size_t>(n));
+  pz_.resize(static_cast<size_t>(n));
+  for (Eigen::Index k = 0; k < n; ++k) {
+    const Vector3d p = points.col(indices_[static_cast<size_t>(k)]);
+    px_[static_cast<size_t>(k)] = p(0);
+    py_[static_cast<size_t>(k)] = p(1);
+    pz_[static_cast<size_t>(k)] = p(2);
+  }
 }
 
 // Recursive median split; returns the node id. Node 0 is the root.
@@ -59,12 +151,11 @@ int NearestNeighborIndex::buildRecursive(int begin, int end) {
       const Vector3d extent = node.max - node.min;
       if (extent(1) > extent(axis)) axis = 1;
       if (extent(2) > extent(axis)) axis = 2;
+      // (mid is only used to partition; the split value itself is not stored.)
       std::nth_element(indices_.begin() + begin, indices_.begin() + mid, indices_.begin() + end,
                        [this, axis](uint32_t a, uint32_t b) {
                          return (*points_)(axis, a) < (*points_)(axis, b);
                        });
-      node.axis = axis;
-      node.split = (*points_)(axis, indices_[static_cast<size_t>(mid)]);
     }
   }
   if (leaf) return node_id;
@@ -94,11 +185,16 @@ void NearestNeighborIndex::search(int node_id, const Vector3d& query, double& be
 
     if (node.left < 0) {
       for (int i = node.begin; i < node.end; ++i) {
-        const uint32_t pi = indices_[static_cast<size_t>(i)];
-        const double sq = (points_->col(pi) - query).squaredNorm();
+        // Same expression on the same values as before, only read sequentially
+        // (see px_ in the header) - the traversal order is unchanged, so the
+        // chosen index is too.
+        const Vector3d d(px_[static_cast<size_t>(i)] - query(0),
+                         py_[static_cast<size_t>(i)] - query(1),
+                         pz_[static_cast<size_t>(i)] - query(2));
+        const double sq = d.squaredNorm();
         if (sq < best_sq) {
           best_sq = sq;
-          best_idx = static_cast<int64_t>(pi);
+          best_idx = static_cast<int64_t>(indices_[static_cast<size_t>(i)]);
         }
       }
       continue;
@@ -149,7 +245,10 @@ void NearestNeighborIndex::searchK(int node_id, const Vector3d& query, int k, in
   if (node.left < 0) {
     for (int i = node.begin; i < node.end; ++i) {
       const uint32_t pi = indices_[static_cast<size_t>(i)];
-      const double d = (points_->col(pi) - query).squaredNorm();
+      const Vector3d dv(px_[static_cast<size_t>(i)] - query(0),
+                        py_[static_cast<size_t>(i)] - query(1),
+                        pz_[static_cast<size_t>(i)] - query(2));
+      const double d = dv.squaredNorm();
       if (d >= worst_sq && count >= k) continue;
       // Insertion into the sorted (ascending) top-k list.
       int pos = (count < k) ? count : k - 1;

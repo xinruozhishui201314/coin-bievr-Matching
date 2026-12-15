@@ -54,6 +54,14 @@ VoxelMap::VoxelMap(const VoxelMapConfig& config) : config_(config) {
   inv_px_size_ = 1.0 / config_.pixel_size;
 }
 
+void VoxelMap::releaseBuildImages() {
+  for (auto& kv : entries_) {
+    Voxel& voxel = kv.second.voxel;
+    voxel.bump_img.resize(0, 0);
+    voxel.intensity_img.resize(0, 0);
+  }
+}
+
 void VoxelMap::clear() {
   query_.reset();
   neighbors_.reset();
