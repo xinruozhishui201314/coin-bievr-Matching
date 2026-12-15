@@ -289,7 +289,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
 
   const Eigen::Index n = source_->cols();
   const auto runChunk = [&](const Eigen::Index begin, const Eigen::Index end,
-                            Accum& acc) {
+                            Accum& acc, int chunk_id) {
   double cost = 0.0;
   int effective = 0;
   int n_point_plane = 0;
@@ -298,6 +298,22 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   int unmatched = 0;
   Matrix6d H_local = Matrix6d::Zero();
   Vector6d b_local = Vector6d::Zero();
+  std::vector<Contribution>& contribs = contrib_buffers_[static_cast<size_t>(chunk_id)];
+  contribs.clear();
+  // Phase 1 of round 19: book the cost (which is a sum in point order either way)
+  // and *record* the 6x6 contribution instead of applying it here. The record is
+  // replayed by phase 2 below in exactly the order it was pushed, so H and b are
+  // summed in the same sequence as the fused loop summed them - the point loop is
+  // free to be rearranged or vectorised without moving a single bit.
+  const auto record = [&](const double delta, const Row6d& J_in, const double r_in) {
+    cost += lossValue(r_in, delta);
+    if (!jacobians) return;
+    Contribution c;
+    c.J = J_in;
+    c.r = r_in;
+    c.wJ = lossWeight(r_in, delta) * J_in;
+    contribs.push_back(c);
+  };
   for (Eigen::Index i = begin; i < end; ++i) {
     const Vector3d p_W = R_T * source_->col(i) + t_T;
 
@@ -313,13 +329,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
         J *= scale;
       }
       ++effective;
-      cost += lossValue(r_scaled, delta_g);
-      if (jacobians) {
-        const double w = lossWeight(r_scaled, delta_g);
-        const Row6d wJ = w * J;
-        H_local.noalias() += wJ.transpose() * J;
-        b_local.noalias() += wJ.transpose() * r_scaled;
-      }
+      record(delta_g, J, r_scaled);
     };
     // k-NN plane fallback: returns true when it took the point.
     const auto useKnnPlane = [&]() -> bool {
@@ -363,13 +373,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       }
       ++effective;
       if (relative) ++n_relative_cylinder;
-      cost += lossValue(r_scaled, delta_g);
-      if (jacobians) {
-        const double w = lossWeight(r_scaled, delta_g);
-        const Row6d wJ = w * J;
-        H_local.noalias() += wJ.transpose() * J;
-        b_local.noalias() += wJ.transpose() * r_scaled;
-      }
+      record(delta_g, J, r_scaled);
       return true;
     };
 
@@ -468,13 +472,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
               J_plane *= scale;
             }
             ++effective;
-            cost += lossValue(r_scaled, delta_g);
-            if (jacobians) {
-              const double w = lossWeight(r_scaled, delta_g);
-              const Row6d wJ = w * J_plane;
-              H_local.noalias() += wJ.transpose() * J_plane;
-              b_local.noalias() += wJ.transpose() * r_scaled;
-            }
+            record(delta_g, J_plane, r_scaled);
             continue;
           }
         }
@@ -526,13 +524,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
                 J_axis.tail<3>() = axis.transpose() * R_T;
                 J_axis *= axis_scale;
               }
-              cost += lossValue(r_scaled, delta_g);
-              if (jacobians) {
-                const double w = lossWeight(r_scaled, delta_g);
-                const Row6d wJ = w * J_axis;
-                H_local.noalias() += wJ.transpose() * J_axis;
-                b_local.noalias() += wJ.transpose() * r_scaled;
-              }
+              record(delta_g, J_axis, r_scaled);
               used = true;
             }
             if (used) {
@@ -562,13 +554,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     }
 
     ++effective;
-    cost += lossValue(r, delta_g);
-    if (jacobians) {
-      const double w = lossWeight(r, delta_g);
-      const Row6d wJ = w * J;
-      H_local.noalias() += wJ.transpose() * J;
-      b_local.noalias() += wJ.transpose() * r;
-    }
+    record(delta_g, J, r);
 
     // 4) photometric residual on the same correspondence
     if (!use_int) continue;
@@ -620,7 +606,6 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     const double inv_px_int = int_map->invPixelSize();
     const double r_int = w_int * (I_scan - I_map_int);
     ++n_intensity;
-    cost += lossValue(r_int, delta_i);
     if (jacobians) {
       // The (u, v) parametrisation of the *coarse* patch is the one that
       // differentiates, so the geometric derivatives are recomputed in it.
@@ -629,11 +614,17 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       dpo_int.block<3, 3>(0, 3) = R_CI_int;
       const Row6d J_int = -(w_int * inv_px_int) *
                           (grad_int_x * dpo_int.row(0) + grad_int_y * dpo_int.row(1));
-      const double w = lossWeight(r_int, delta_i);
-      const Row6d wJ = w * J_int;
-      H_local.noalias() += wJ.transpose() * J_int;
-      b_local.noalias() += wJ.transpose() * r_int;
+      record(delta_i, J_int, r_int);
+    } else {
+      record(delta_i, Row6d::Zero(), r_int);
     }
+  }
+
+  // Phase 2: replay the records in the order they were produced (point index order
+  // inside the chunk) - the reduction the fused loop used to do inline.
+  for (const Contribution& c : contribs) {
+    H_local.noalias() += c.wJ.transpose() * c.J;
+    b_local.noalias() += c.wJ.transpose() * c.r;
   }
 
   acc.cost = cost;
@@ -649,6 +640,9 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   // Fixed chunking => machine-independent results (see Accum above).
   constexpr int kChunks = 16;
   const int chunks = (n >= kChunks * 64) ? kChunks : 1;
+  if (static_cast<int>(contrib_buffers_.size()) != chunks) {
+    contrib_buffers_.assign(static_cast<size_t>(chunks), std::vector<Contribution>());
+  }
   std::vector<Accum> accum(static_cast<size_t>(chunks));
   std::vector<Eigen::Index> bounds(static_cast<size_t>(chunks) + 1);
   for (int c = 0; c <= chunks; ++c) {
@@ -662,7 +656,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   if (threads <= 1) {
     for (int c = 0; c < chunks; ++c) {
       runChunk(bounds[static_cast<size_t>(c)], bounds[static_cast<size_t>(c) + 1],
-               accum[static_cast<size_t>(c)]);
+               accum[static_cast<size_t>(c)], c);
     }
   } else {
     // Persistent pool instead of one thread pair per pass: the linearisation is a
@@ -676,7 +670,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     }
     pool_->run(chunks, [&](int c) {
       runChunk(bounds[static_cast<size_t>(c)], bounds[static_cast<size_t>(c) + 1],
-               accum[static_cast<size_t>(c)]);
+               accum[static_cast<size_t>(c)], c);
     });
   }
 

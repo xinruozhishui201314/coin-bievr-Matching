@@ -72,6 +72,10 @@ reg.align(prior);                   // Eigen::Isometry3d
   `indices_` sequence preserved) so a leaf scan is three sequential streams instead of
   sixteen gathers: -7 % per query, bit-identical (same value, same tie-breaking). See
   §19 of `docs/REVIEW.md`.
+* **Two-phase linearisation** — the point loop records each contribution and replays it
+  in order, so the reduction is bit-identical while the evaluation is order-free (the
+  prerequisite for batching the k-NN queries). SIMD was measured and rejected: `-mavx2`
+  alone changes Eigen's reduction order. See §21 of `docs/REVIEW.md`.
 * **Disjoint stage timings** — `refine_ms` (direct pyramid), `sweep_ms` (hypothesis
   scoring + candidate refinements) and `polish_ms` no longer overlap, so the stages add
   up to the frame; a realtime frame is ~50 % sweep bucket, ~35 % direct pyramid, ~13 %
