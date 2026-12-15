@@ -336,6 +336,23 @@ class Solver {
   const std::vector<Cylinder>* source_cylinders_ = nullptr;
   const SourceCylinderBinding* source_binding_ = nullptr;
   const PointPlaneIndex* point_planes_ = nullptr;
+  /// One recorded contribution of a source point: the scaled Jacobian row, the
+  /// loss-weighted copy of it and the scaled residual. Round 19 splits the point
+  /// loop into a phase that *evaluates* points (order-free once the 6x6 update is
+  /// deferred) and a phase that *reduces* the records in point order, which is
+  /// what keeps H and b bit-identical while the evaluation becomes free to be
+  /// rearranged or vectorised.
+  struct Contribution {
+    Row6d J = Row6d::Zero();
+    Row6d wJ = Row6d::Zero();
+    double r = 0.0;
+  };
+
+  /// Per-chunk scratch for the recorded contributions, one vector per chunk. Kept
+  /// on the solver (not in Accum, which is rebuilt every pass) so the capacities
+  /// survive the hundreds of linearisations a frame performs.
+  mutable std::vector<std::vector<Contribution>> contrib_buffers_;
+
   /// Persistent worker pool for the chunked point loop. Created on first use and
   /// sized to `linearize`'s thread count: a Gauss-Newton pass is a ~1 ms job that
   /// used to create and join its threads every time (3.1 % of the linearisation
