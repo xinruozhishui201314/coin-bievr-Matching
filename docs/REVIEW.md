@@ -2329,3 +2329,88 @@ g++ -std=c++17 -O3 -DNDEBUG -Iinclude -I<Eigen> -Itest /tmp/frontier.cpp \
 prints medians. The stage and region tables come from the same harness with
 `-DBIEVR_PROFILE` and an `rdtsc`-instrumented solver copy (profiling hooks are not in the
 tree).
+
+## 19. Cache-friendly k-d layout, and two ideas that did not pay off (round 17)
+
+### 19.1 What the open-source state of the art does, and what applies here
+
+The k-NN query is 28 % of a linearisation (18.3) and issues ~14 *dependent* cache
+misses per query: every visited leaf gathers its points out of the caller's
+`3 x n` matrix, so 16 candidates per leaf are 16 unrelated cache lines. That is the
+one detail every recent open-source ANN implementation fixes:
+
+* **small_gicp** (Koide et al., JOSS 2024) - `UnbalancedKdTree` stores the cloud
+  *in tree order* (an index permutation plus a reordered point array) so a leaf is
+  contiguous, and parallelises the build/query by index ranges.
+* **nanoflann**'s SOA layout does the same for the coordinate storage: three
+  separate coordinate arrays so a leaf scan is three sequential streams instead of
+  a strided gather.
+* **ikd-Tree** (FAST-LIO2) goes further with incremental re-insertion, which is not
+  applicable here - the voxel map is immutable once prepared (14.1).
+
+The reordering is normally an approximation risk (a leaf is visited in a different
+sequence, so ties break differently). It does not have to be: store the copy in
+`indices_` order, i.e. `sorted[k] == points.col(indices_[k])`, and a leaf scan
+visits exactly the same points in exactly the same sequence as before. That is a
+layout change only, so the result is bit-identical by construction, ties included.
+
+### 19.2 Implementation
+
+`NearestNeighborIndex` gained `px_ / py_ / pz_` (`bievr_common.h`), filled once at
+the end of `build()` in `indices_` order, and `search()` / `searchK()` read them
+instead of gathering `points_->col(pi)`. The distance is still formed as
+`Vector3d dx(...); dx.squaredNorm()` on the same three doubles, so the floating-point
+expression (and Eigen's reduction order for a 3-vector) is unchanged. Cost: one
+extra `24 B x n` copy per index, 1.2 MB for a 50k-point plane cloud.
+
+### 19.3 Measured
+
+Isolated query micro-benchmark (20k uniform points, leaf 16, 300k queries within
+2 m, `-O3`), `ns/query`, three interleaved rounds:
+
+| build | round 1 | round 2 | round 3 |
+|---|---|---|---|
+| gather (before) | 514.7 | 513.8 | 535.1 |
+| tree order + SOA (after) | 478.5 | 492.8 | 475.8 |
+
+**-7 % on the query**, and the accumulator that sums every returned squared
+distance is *identical* (`sink=696160.465907`, 899 658 hits in both) - i.e. the
+answers are bit-identical, not merely close. At the frame level that is ~2 %, which
+is below the ±5 % wall-clock noise of this 2-core host (measured: the same binary
+varies by that much between rounds), so it is documented as a verified query win
+rather than a claimed frame win.
+
+### 19.4 Rejected this round
+
+* **Parallel sweep scoring.** The yaw sweep scores 4 candidates serially, and the
+  solves are independent, so the 4 were spread over `max_threads` with a
+  single-threaded solver each (results written by candidate index, reduced in that
+  order - bit-identical by construction). Measured with min-of-6 per-frame wall
+  time (the robust estimator on this host): park/1 100.8-105.6 -> 98.9-104.3,
+  park/5 **139.8-144.6 -> 145.9-148.6 (+4 %)**, grove/1 147.1-152.6 -> 142.6-153.9.
+  A wash to slightly worse: each candidate has its own serial prologue (building its
+  plane index over the coarse map), so splitting the threads across candidates adds
+  serial work instead of removing it (Amdahl). Reverted; the patch was
+  `git checkout -- src/bievr_pipeline.cpp`.
+* **Parallelising the map build.** `VoxelMap::integrate` already chunks the
+  per-voxel work (PCA, image fold, smoothing) over a fixed number of slices and runs
+  those in parallel with per-voxel independence, and `prepareMap` builds the levels
+  in parallel. There is no serial block left to attack there.
+
+### 19.5 Verification
+
+100-case fingerprint dump identical to the round-15 baseline; **50 tests /
+31 716 checks, 0 failures** (`kdtree_matches_brute_force` is the direct check that
+the reordered storage answers like brute force); ASan/UBSan clean on the k-d tests
+and on `scan_to_map`.
+
+### 19.6 Where this leaves the 100 ms question
+
+Round 16's numbers stand: the realtime preset is a ~90-170 ms frame, the accurate
+preset 0.35-1.1 s, and after this round the bit-identical well is essentially dry -
+what is left is (a) the batched multi-query descent (17.6, expected another ~10 % of
+the pass), (b) accuracy-relevant reductions: fewer points, fewer levels, one
+refinement instead of two, and (c) more cores. Nothing in the open-source practice
+reviewed here changes that arithmetic: those libraries are fast because they keep
+the *same* algorithmic budget and spend it on fewer misses, which is what 18 and 19
+already did (memory-bound at 1.3 % arithmetic).

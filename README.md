@@ -68,6 +68,10 @@ reg.align(prior);                   // Eigen::Isometry3d
   results over a 100-case battery. Six measured-and-rejected experiments, the
   thread-scaling numbers and the quantitative reason no CUDA backend is shipped are
   in `docs/REVIEW.md` section 17.
+* **k-NN layout** — the plane index stores its points in tree order (`px_/py_/pz_`,
+  `indices_` sequence preserved) so a leaf scan is three sequential streams instead of
+  sixteen gathers: -7 % per query, bit-identical (same value, same tie-breaking). See
+  §19 of `docs/REVIEW.md`.
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.

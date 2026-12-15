@@ -93,6 +93,9 @@ void ChunkPool::run(int chunks, const std::function<void(int)>& job) {
 void NearestNeighborIndex::clear() {
   nodes_.clear();
   indices_.clear();
+  px_.clear();
+  py_.clear();
+  pz_.clear();
   points_ = nullptr;
 }
 
@@ -108,6 +111,17 @@ void NearestNeighborIndex::build(const Matrix3X& points, int leaf_size) {
   nodes_.reserve(static_cast<size_t>(2 * n / leaf_size_ + 8));
   buildRecursive(0, static_cast<int>(n));  // creates node 0 == root
   nodes_.shrink_to_fit();
+  // Materialise the tree order (one pass, once per build) so that a leaf scan is
+  // three sequential streams instead of 16 gathers.
+  px_.resize(static_cast<size_t>(n));
+  py_.resize(static_cast<size_t>(n));
+  pz_.resize(static_cast<size_t>(n));
+  for (Eigen::Index k = 0; k < n; ++k) {
+    const Vector3d p = points.col(indices_[static_cast<size_t>(k)]);
+    px_[static_cast<size_t>(k)] = p(0);
+    py_[static_cast<size_t>(k)] = p(1);
+    pz_[static_cast<size_t>(k)] = p(2);
+  }
 }
 
 // Recursive median split; returns the node id. Node 0 is the root.
@@ -171,11 +185,16 @@ void NearestNeighborIndex::search(int node_id, const Vector3d& query, double& be
 
     if (node.left < 0) {
       for (int i = node.begin; i < node.end; ++i) {
-        const uint32_t pi = indices_[static_cast<size_t>(i)];
-        const double sq = (points_->col(pi) - query).squaredNorm();
+        // Same expression on the same values as before, only read sequentially
+        // (see px_ in the header) - the traversal order is unchanged, so the
+        // chosen index is too.
+        const Vector3d d(px_[static_cast<size_t>(i)] - query(0),
+                         py_[static_cast<size_t>(i)] - query(1),
+                         pz_[static_cast<size_t>(i)] - query(2));
+        const double sq = d.squaredNorm();
         if (sq < best_sq) {
           best_sq = sq;
-          best_idx = static_cast<int64_t>(pi);
+          best_idx = static_cast<int64_t>(indices_[static_cast<size_t>(i)]);
         }
       }
       continue;
@@ -226,7 +245,10 @@ void NearestNeighborIndex::searchK(int node_id, const Vector3d& query, int k, in
   if (node.left < 0) {
     for (int i = node.begin; i < node.end; ++i) {
       const uint32_t pi = indices_[static_cast<size_t>(i)];
-      const double d = (points_->col(pi) - query).squaredNorm();
+      const Vector3d dv(px_[static_cast<size_t>(i)] - query(0),
+                        py_[static_cast<size_t>(i)] - query(1),
+                        pz_[static_cast<size_t>(i)] - query(2));
+      const double d = dv.squaredNorm();
       if (d >= worst_sq && count >= k) continue;
       // Insertion into the sorted (ascending) top-k list.
       int pos = (count < k) ? count : k - 1;

@@ -265,6 +265,19 @@ class NearestNeighborIndex {
 
   std::vector<Node> nodes_;
   std::vector<uint32_t> indices_;
+  /// The points again, in tree order: `sorted_[k] == points_->col(indices_[k])`.
+  /// A leaf scan used to gather 16 columns out of the caller's matrix, i.e. 16
+  /// independent cache lines per leaf, while the k-NN query is 28 % of a
+  /// linearisation and issues ~14 serial misses. Contiguous storage turns that
+  /// into three sequential streams and lets the loop vectorise. Kept
+  /// structure-of-arrays rather than Matrix3X so a leaf's 16 points are 3 x 128 B
+  /// instead of 16 x 24 B scattered. Storing them in *indices_ order* (not sorted
+  /// by value) is what keeps the result bit-identical: a leaf is scanned in
+  /// exactly the sequence it was scanned in before, so even tie-breaking between
+  /// two equidistant points is unchanged.
+  std::vector<double> px_;
+  std::vector<double> py_;
+  std::vector<double> pz_;
   const Matrix3X* points_ = nullptr;
   int leaf_size_ = 16;
 };
