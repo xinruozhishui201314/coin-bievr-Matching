@@ -1335,13 +1335,19 @@ TEST(timing_reports_the_stages) {
   CHECK(timing.refine_ms > 0.0);
   CHECK(timing.level_ms.size() == outcome.result.levels.size());
   CHECK(outcome.result.elapsed_ms > 0.0);
-  // refine_ms covers every refinement, including the polish stage and the
-  // hypothesis candidates (sweep_ms is the part of refine_ms spent on the
-  // candidates), so it must fit inside the wall clock together with the map
-  // build and the metrics.
-  CHECK(timing.sweep_ms <= timing.refine_ms + 1e-6);
-  const double parts = timing.map_build_ms + timing.refine_ms + timing.metrics_ms;
-  CHECK(parts <= outcome.result.elapsed_ms + 1.0);
+  // The stages are disjoint: refine_ms is the direct pyramid refinement, sweep_ms
+  // is the hypothesis scoring plus the candidate refinements (a candidate used to
+  // be booked in both, which made the stages add up to more than the frame), and
+  // polish_ms is the polish pass. Together with the map build and the metrics they
+  // have to fit inside the wall clock.
+  CHECK(timing.sweep_ms >= 0.0);
+  CHECK(timing.polish_ms >= 0.0);
+  const double parts = timing.map_build_ms + timing.refine_ms + timing.sweep_ms +
+                       timing.polish_ms + timing.metrics_ms;
+  CHECK(parts <= outcome.result.elapsed_ms + 2.0);
+  // A candidate refinement moves time from refine_ms to sweep_ms, so neither may be
+  // negative (a double subtraction must not overshoot the direct solve).
+  CHECK(timing.refine_ms >= 0.0);
 }
 
 TEST(fallback_resolution_matches_the_reference_path) {

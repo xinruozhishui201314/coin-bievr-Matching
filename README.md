@@ -72,6 +72,10 @@ reg.align(prior);                   // Eigen::Isometry3d
   `indices_` sequence preserved) so a leaf scan is three sequential streams instead of
   sixteen gathers: -7 % per query, bit-identical (same value, same tie-breaking). See
   §19 of `docs/REVIEW.md`.
+* **Disjoint stage timings** — `refine_ms` (direct pyramid), `sweep_ms` (hypothesis
+  scoring + candidate refinements) and `polish_ms` no longer overlap, so the stages add
+  up to the frame; a realtime frame is ~50 % sweep bucket, ~35 % direct pyramid, ~13 %
+  data preparation. See §20 of `docs/REVIEW.md`.
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.

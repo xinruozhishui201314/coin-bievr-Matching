@@ -406,9 +406,9 @@ struct PipelineTiming {
   double cylinders_ms = 0.0;       ///< target cylinder extraction
   double source_cylinders_ms = 0.0;
   double point_planes_ms = 0.0;    ///< k-NN plane index build
-  double refine_ms = 0.0;          ///< all pyramid refinements (incl. the direct one)
+  double refine_ms = 0.0;          ///< the direct pyramid refinement only
   double polish_ms = 0.0;
-  double sweep_ms = 0.0;           ///< hypothesis scoring
+  double sweep_ms = 0.0;           ///< hypothesis scoring + the candidate refinements
   double metrics_ms = 0.0;         ///< fitness / inlier / nearest-neighbour metrics
   std::vector<double> level_ms;    ///< solve time per level, index 0 = finest
   int num_refinements = 1;         ///< 1 = the direct solve only (no sweep refinement)
