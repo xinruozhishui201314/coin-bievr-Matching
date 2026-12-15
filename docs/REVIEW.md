@@ -2528,3 +2528,84 @@ divergence; the equivalent budget should be spent deliberately, not opportunisti
   direct+sweep buckets are ~86 % of the frame and scale nearly linearly with threads on
   the chunked loop (13.15.4), so 4 cores put park/1 near 55 ms and park/5 near 75 ms - or
   an explicit accuracy trade in the presets.
+
+## 21. Two-phase linearisation, and why the AVX2 kernel behind it does not ship (round 19)
+
+### 21.1 The plan
+
+20.5 proposed the one remaining *equivalent* lever: make the point loop order-free by
+deferring the 6x6 reduction, then vectorise the per-point arithmetic. This round did
+step one, and measured step two.
+
+### 21.2 Step 1 (shipped): evaluate, then reduce
+
+All six accumulation sites of `linearize` (voxel patch, plane fallback, k-NN plane,
+cylinder, PCA line/blob axes, intensity) used to do the same thing inline: book the loss
+value and apply `H += wJ^T J`, `b += wJ^T r`. They now call a single `record(delta, J,
+r)` that books the cost (still a sum in point order) and appends
+`{J, wJ, r}` to a per-chunk buffer; after the point loop the buffers are replayed in the
+order they were filled, which is exactly the order the fused loop used.
+
+* **Bit-identical by construction**: the reduction sees the same sequence of
+  rank-one updates. Verified against the pre-change build on a **96-case fingerprint**
+  (6 scenes x 4 seeds x 2 presets x 2 priors, 17 significant digits on the pose, the
+  costs, the iteration counts and every diagnostic - see 21.5): byte-for-byte identical.
+* **Free**: per-align CPU time is within noise on every scene/preset (park/1 realtime
+  284.5/284.2/269.1 -> 278.5/281.4/290.0 ms; grove/1 realtime 406/413/413 ->
+  388/417/384). The buffer is one chunk (375 points x 72 B = 27 kB), so it stays in L2
+  and adds no allocator traffic (it lives on the solver and only grows once).
+
+### 21.3 Step 2 (measured, not shipped): the AVX2 transform kernel
+
+The kernel transformed four source points per AVX2 instruction group (`R_T * p + t_T`
+for 4 lanes, AoS -> SoA deinterleave), guarded by `__AVX2__`, with the scalar loop as
+the fallback. Two measurements ended it:
+
+**(a) It cannot be bit-identical, and neither can any intrinsics kernel.** Comparing
+builds that differ *only* in the compile flag, with the kernel compiled out:
+
+| build | 96-case fingerprint |
+|---|---|
+| `-O3` | baseline |
+| `-O3 -mavx2` (kernel disabled) | **differs from the baseline** |
+
+`-mavx2` alone already changes every result, because Eigen packetises differently per
+ISA (2-wide SSE2 vs 4-wide AVX2, and its `predux` reduces `(c0+c2)+c1`, not `c0+(c1+c2)`
+nor `(c0+c1)+c2` - both were tried and both mismatched). A hand-written kernel would have
+to reproduce Eigen's reduction *for the ISA the user compiles with*, per expression.
+Making SIMD possible therefore requires first pinning the scalar reference itself -
+project-wide `-ffp-contract=off` plus explicit scalar expressions in the hot path instead
+of Eigen products - which changes today's results. That is a deliberate, documented break,
+not an optimisation, so it is not done here.
+
+**(b) Even ignoring identity, there is nothing to win.** With the same flags, kernel on
+vs off (CPU ms per align, two interleaved rounds): park/1 realtime 307.9/279.0 vs
+261.8/294.2; park/5 realtime 632.7/542.4 vs 557.7/604.3; grove/1 realtime 380.1/385.0 vs
+448.0/406.5 - noise in both directions. The pose transform is 7.3 % of a pass (18.3), and
+the AoS -> SoA deinterleave plus the stores eat the arithmetic it saves. The parts that
+*would* win - the four bilinear taps and the per-plane Jacobian - need one gather per tap
+per lane from a different voxel image, which AVX2 gathers do at 12-20 cycles: slower than
+the scalar loads.
+
+### 21.4 What step 1 actually unlocked
+
+Not SIMD, but the other item on the list: **batched multi-query k-d descent**. The k-NN
+plane query is 28.1 % of a pass and issues ~14 dependent cache misses per query; batching
+N queries with one traversal stack each leaves every query's visit order untouched, so it
+is bit-identical by construction - but it needs the reduction to be decoupled from the
+evaluation (otherwise the batch would reorder the sums). That is exactly what 21.2
+provides, and because the plane lookup happens in the middle of a point's evaluation the
+next step splits phase 1 once more: cascade first, then all pending k-NN queries as one
+batch, then the residual/Jacobian. Expected 27 % -> 14 % of a pass, i.e. -10..13 % per
+frame, with no change to any output.
+
+### 21.5 Verification and the fingerprint harness
+
+The round-18 doc's "100-case fingerprint dump" harness lived in `/tmp` and was lost with
+the sandbox scratch; it is re-created as `/tmp/fp.cpp` (96 cases, 6 scenes x 4 seeds x 2
+presets x 2 priors, `%.17g`, prints pose, costs, iterations, correspondence ratio,
+fitness, inlier ratio, condition number, degeneracy eigenvalues, cylinder/plane counters
+and per-level reports). Baselines are produced by building the *previous commit* in a
+pristine directory (`git archive HEAD | tar -x -C /tmp/head`), so the check does not
+depend on any stored file. Results this round: 50 tests / 31 718 checks, 0 failures, and
+the 96-case fingerprint identical to `6d94bf2`.
