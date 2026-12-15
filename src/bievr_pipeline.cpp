@@ -741,11 +741,13 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       out.last.final_cost = reported_cost;
       out.reports[0].final_cost = reported_cost;
     }
-    // `refine_ms` covers the polish when it runs inside a refinement; for the
-    // winner-only polish (`polish_winner_only`) it is outside one, so add it here
-    // whenever the caller does not already account for it.
-    timing.polish_ms += msSince(polish_start);
-    if (!inside_refine) timing.refine_ms += msSince(polish_start);
+    // The stages are disjoint (see PipelineTiming): the polish pass is booked in
+    // polish_ms only, and when it runs inside a refinement the refinement's own
+    // total - which includes it - gives it back here, so refine_ms is the pyramid
+    // work alone.
+    const double polish_ms = msSince(polish_start);
+    timing.polish_ms += polish_ms;
+    if (inside_refine) timing.refine_ms -= polish_ms;
   };
 
   const auto refine = [&](const Isometry3d& start, bool do_polish) {
@@ -863,6 +865,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
              score.voxel * std::max(1.0, config.source_leaf_scale) * 2.0, config.max_search_points,
              score_points, use_intensity ? &score_intensity : nullptr);
 
+    const auto scoring_start = clockNow();
     for (int yi = 0; yi < yaw_steps; ++yi) {
       const double yaw = sample(yaw_steps, yi, yaw_range);
       for (int ti = 0; ti < trans_steps; ++ti) {
@@ -879,6 +882,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
         candidate_costs.push_back(solver.result().final_cost);
       }
     }
+    timing.sweep_ms += msSince(scoring_start);
 
     std::vector<size_t> order(candidates.size());
     for (size_t k = 0; k < order.size(); ++k) order[k] = k;
@@ -897,8 +901,17 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       for (size_t rank = 0; rank < refine_count; ++rank) {
         const size_t k = order[rank];
         const auto candidate_start = clockNow();
+        const double polish_before_candidate = timing.polish_ms;
         Refined candidate = refine(candidates[k], polish_in_refine);
-        timing.sweep_ms += msSince(candidate_start);
+        const double candidate_ms = msSince(candidate_start);
+        const double polish_inside = timing.polish_ms - polish_before_candidate;
+        // `refine` is the same lambda the direct solve uses and books its own
+        // duration in refine_ms, so a candidate refinement used to land in *both*
+        // refine_ms and sweep_ms - on park/1 realtime that made the reported stages
+        // add up to ~1.6x the frame. Move the pass instead of counting it twice:
+        // refine_ms is now the direct solve only, sweep_ms is scoring + candidates.
+        timing.sweep_ms += candidate_ms - polish_inside;
+        timing.refine_ms -= candidate_ms;
         hypothesis_costs.push_back(candidate_costs[k]);
         ++used_hypotheses;
         ++timing.num_refinements;

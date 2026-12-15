@@ -2147,7 +2147,7 @@ interleaving *several queries* breaks that chain (17.5).
   report: the new code at `-O3` and the round-14 baseline at `-O2` differ in **zero
   bytes**. That is stronger than reproducing the 3-seed accuracy table - identical
   results imply identical accuracy.
-* **49 tests / 31 003 checks, 0 failures** (round 16 raises this to 50 / 31 716 with the `ChunkPool` test). The new
+* **49 tests / 31 003 checks, 0 failures** (round 16 raises this to 50 / 31 718 with the `ChunkPool` and stage-attribution tests). The new
   `known_answer_fingerprint_survives_the_solver_tuning` writes the 17-digit pose, the
   final cost, the iteration count and two correspondence diagnostics of four cases
   (park accurate, park realtime, corridor, open field) into the suite and compares them
@@ -2293,7 +2293,7 @@ exists.
   integrated is unaffected because the release is opt-in and only `prepareMap` calls it.
 
 Verification: 100-case fingerprint dump identical to the pre-change baseline, **50 tests /
-31 716 checks, 0 failures**, ASan/UBSan spot runs on `repeated_alignment` and
+31 718 checks, 0 failures**, ASan/UBSan spot runs on `repeated_alignment` and
 `scan_to_map` clean.
 
 ### 18.6 What a sub-100 ms frame would cost
@@ -2400,7 +2400,7 @@ rather than a claimed frame win.
 ### 19.5 Verification
 
 100-case fingerprint dump identical to the round-15 baseline; **50 tests /
-31 716 checks, 0 failures** (`kdtree_matches_brute_force` is the direct check that
+31 718 checks, 0 failures** (`kdtree_matches_brute_force` is the direct check that
 the reordered storage answers like brute force); ASan/UBSan clean on the k-d tests
 and on `scan_to_map`.
 
@@ -2414,3 +2414,117 @@ refinement instead of two, and (c) more cores. Nothing in the open-source practi
 reviewed here changes that arithmetic: those libraries are fast because they keep
 the *same* algorithmic budget and spend it on fewer misses, which is what 18 and 19
 already did (memory-bound at 1.3 % arithmetic).
+
+## 20. Is there an *equivalent* method for a large speedup? (round 18)
+
+The question is narrower than 18: not "is it under 100 ms", but "is there a
+transformation that is *equivalent* - same result to the last bit - and removes a
+large part of the time". This round answers it with measurements, and fixes the
+attribution that makes the answer readable.
+
+### 20.1 First, the stage table was double counting
+
+`refine_ms` booked the whole refinement lambda, and the sweep loop booked each
+*candidate* refinement again in `sweep_ms`, while a polish inside a refinement landed
+in both `refine_ms` and `polish_ms`. On park/1 realtime the reported stages added up to
+~1.6x the frame. The stages are now disjoint - `refine_ms` is the direct pyramid,
+`sweep_ms` is hypothesis scoring plus the candidate refinements, `polish_ms` the polish
+pass - and the test `timing_reports_the_stages` asserts the sum fits inside the wall
+clock. With that fixed, a realtime frame is:
+
+| scene | frame (min of 5) | prep (map build + source cylinders) | direct refine | sweep bucket | polish |
+|---|---|---|---|---|---|
+| park/1 | 103.0 | 6.7 + 6.4 | 36.0 | **50.5** | 8.3 |
+| park/5 | 138.9 | 6.5 + 6.8 | 46.4 | **83.9** | 20.5 |
+| grove/1 | 148.7 | 9.3 + 10.6 | 61.6 | **58.4** | 24.6 |
+
+ms, prepared map, `-O3`, 2 threads, 3° / 0.5 m prior. **The sweep bucket is ~50 % of a
+realtime frame** and the direct solve ~35 %; the per-frame data preparation is ~13 %.
+
+### 20.2 What the sweep bucket is, and why it cannot be gated
+
+It is the yaw sweep's scoring pass (4 candidates x 8 iterations on the score level)
+plus `max_hypotheses = 2` *full pyramid refinements* of the best candidates. The winner
+is decided on the finest-level cost, so a candidate that is not refined to level 0
+cannot be compared - and the cheap alternative, gating on the score-level cost, is
+measurably unsafe (18.4: `search_on_demand` halves the frame and fails 0/3 at a 20° /
+0.5 m prior, because a wrong-basin pose scores *well*). The candidates differ only by
+yaw, and the sweep exists exactly for the case where the direct solve lands in the wrong
+basin, so neither candidate can be dropped without giving up a scenario the test suite
+pins down.
+
+### 20.3 Spatial reordering: the hypothesis, and the measurement
+
+Every remaining bit-identical idea in the literature is about **memory**: put the work
+in the order in which the data is laid out. The pass visits source points in cloud order,
+so consecutive points hit unrelated voxels; sorting them by voxel cell would, in theory,
+turn the 47.9 % "voxel cascade" (18.3) into near-sequential access. This was measured
+directly, as an upper bound (the experiment sorted the chunk and accumulated in that
+order, so it is *not* equivalent - it exists only to price the locality):
+
+| scene | unsorted (CPU ms) | sorted (CPU ms) |
+|---|---|---|
+| park/1 | 377 / 364 / 364 | 408 / 440 / 402 |
+| park/5 | 732 / 733 / 750 | 846 / 851 / 789 |
+| grove/1 | 356 / 369 / 356 | 386 / 418 / 409 |
+| corridor/5 | 535 / 508 / 486 | 509 / 558 / 530 |
+
+**+11..13 % CPU - the sort costs more than the locality gains.** Three independent
+results now agree that the point loop is *arithmetic-bound, not stall-bound*: this one,
+the probe caches of 18.4 (no change), and the prefetch attempts of earlier rounds (no
+change). The cost of a point is: transform, 2-4 voxel/cell resolutions, 4-8 bilinear
+taps per image, the residual, the loss weight and a 6x6 rank-1 update - ~45 cycles of
+real work, with only 1.3 % of it in the 6x6 accumulation.
+
+### 20.4 What the state of the art actually offers, sorted by "is it equivalent here"
+
+| technique | source | equivalent here? |
+|---|---|---|
+| points stored in tree order, SOA coordinates | small_gicp `UnbalancedKdTree`, nanoflann SOA | **yes, shipped in 19** (-7 %/query) |
+| parallel reduction / avoiding per-correspondence allocation | small_gicp, round 15 | **yes, shipped** (15, 17) |
+| persistent thread pool instead of per-pass threads | common practice | **yes, shipped in 18** |
+| immutable prepared map + per-frame reuse | scan-to-model practice (iVox, small_gicp) | **yes, shipped in 14** |
+| incremental voxel map (ikd-Tree, VDBFusion) | FAST-LIO2 / VDBFusion | no - our map is immutable by design, and re-integration would change the voxel contents |
+| approximate NN (iVox, voxel dilation, VAN-ICP) | iVox, VAN-ICP | no - different correspondences |
+| voxel-hash with fewer points / adaptive thresholds (KISS-ICP, GenZ-ICP) | KISS-ICP | no - fewer points is an accuracy trade |
+| Anderson acceleration / better step proposals | recent LM variants | no - different iteration path, different answer |
+
+Nothing equivalent is left at the *frame* level: the buckets are the direct pyramid, two
+mandatory candidate refinements and 13 % of data preparation.
+
+### 20.5 The one equivalent lever with large headroom, and what it costs
+
+The only remaining transformation that is both equivalent and large is **SIMD across
+source points with an order-preserving reduction**:
+
+1. *Phase 1* (any order, any parallelism): for each source point compute the residual
+   `r_i` and the Jacobian row `J_i`, and store them (7 doubles per point, 336 kB for
+   6000 points).
+2. *Phase 2* (index order): accumulate `H += w_i J_i^T J_i`, `b += w_i J_i^T r_i`, the
+   cost and the statistics.
+
+Because phase 1 is order-free and phase 2 keeps the index order, the result is
+bit-identical - this is the same contract the chunked reduction already relies on. Once
+phase 1 is order-free it can be written 4-wide (AVX2 doubles) with FMA *disabled*, so
+each lane repeats exactly the scalar expression; the 100-case fingerprint dump is the
+acceptance test. Expected: 1.5-2x on the ~85 % of the pass that is arithmetic, i.e.
+-35..45 % per frame.
+
+Why it is not in this round: it is a rewrite of the hot loop into a vector kernel plus a
+scalar fallback and a portability guard (`-mavx2` must not be required), and it has to
+prove bit-identity for every path (cascade, k-NN plane, cylinder, intensity, fallback)
+rather than just the one measured. That is a multi-day change with a real risk of
+divergence; the equivalent budget should be spent deliberately, not opportunistically.
+
+### 20.6 Bottom line
+
+* Equivalent wins *have* been obtained: 14 (map reuse), 15 (-8 %), 16 (thread pool),
+  17 (tree-order layout). Together they took the realtime frame from ~200 ms to
+  ~103-149 ms.
+* **No further large equivalent win is available without the SIMD kernel of 20.5.**
+  Locality tricks are measured dead (20.3), the sweep cannot be gated (20.2), and the
+  remaining algorithmic shortcuts all change the answer.
+* If the target is a hard 100 ms *today*, the honest options are more cores - the
+  direct+sweep buckets are ~86 % of the frame and scale nearly linearly with threads on
+  the chunked loop (13.15.4), so 4 cores put park/1 near 55 ms and park/5 near 75 ms - or
+  an explicit accuracy trade in the presets.
