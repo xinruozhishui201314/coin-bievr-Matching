@@ -649,6 +649,8 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     cfg.degeneracy_eigen_ratio = config.degeneracy_eigen_ratio;
     cfg.weak_eigen_ratio = config.weak_degeneracy_ratio;
     cfg.max_source_points = config.max_source_points;
+    cfg.prior_translation_weight = config.prior_translation_weight;
+    cfg.prior_rotation_weight = config.prior_rotation_weight;
   cfg.plane_fallback_weight = config.plane_fallback_weight;
     cfg.line_weight = config.line_weight;
     cfg.blob_weight = config.blob_weight;
@@ -761,6 +763,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.final_cost = reported_cost;
       report.correspondence_ratio = polished.correspondence_ratio;
       report.effective_points = polished.effective_points;
+      report.pose_stable = polished.pose_stable;
       out.reports[0] = report;
     } else {
       T = T_before;
@@ -834,6 +837,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.final_cost = out.last.final_cost;
       report.correspondence_ratio = out.last.correspondence_ratio;
       report.effective_points = out.last.effective_points;
+      report.pose_stable = out.last.pose_stable;
       out.reports[static_cast<size_t>(l)] = report;
     }
     // The tight polish works on the pyramid's pose and on `out` (last result and
@@ -1018,9 +1022,17 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   result.degeneracy_eigenvalues = best_solver_result.degeneracy_eigenvalues;
   result.degeneracy_eigenvectors = best_solver_result.degeneracy_eigenvectors;
   result.num_weak = best_solver_result.num_weak;
+  // The gate keeps its strict form. Accepting a plateaud pose as "converged" was
+  // measured to be a bad trade: on the round-22 matrix it lifts valid from 14/28
+  // to 23/28, but three grossly wrong solves (yaw 90 deg = 1.57 m, yaw 30 deg +
+  // 2 m = 2.16 m, degenerate field = 73 mm) plateaud too and became valid, i.e.
+  // it trades a cosmetic false reject for a dangerous false accept. A plateau
+  // says the optimizer finished, not that it finished at the right place; that
+  // distinction is published as PipelineResult::pose_stable instead.
   result.valid = result.converged &&
                  result.effective_points >= config.min_correspondence_count &&
                  result.correspondence_ratio >= config.min_correspondence_ratio;
+  result.pose_stable = best_reports[0].pose_stable;
 
   // ---------------------------------------------------------------- metrics
   const auto metrics_start = clockNow();

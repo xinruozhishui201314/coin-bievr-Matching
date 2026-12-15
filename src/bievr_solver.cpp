@@ -854,6 +854,7 @@ bool Solver::align(Isometry3d& T) {
   }
 
   bool converged = false;
+  bool pose_stable = false;
   // `H`/`b` must be the normal equations at the *current* pose. A trial step
   // that gets accepted therefore leaves exactly the normal equations the next
   // iteration needs - and assembling them costs the same as the bare cost
@@ -892,6 +893,9 @@ bool Solver::align(Isometry3d& T) {
         accepted = true;
         ++result_.iterations;
         converged = isConverged(delta, rel);
+        pose_stable = converged ||
+                      (delta.head<3>().norm() < config_.plateau_rotation_epsilon &&
+                       delta.tail<3>().norm() < config_.plateau_translation_epsilon);
         break;
       }
       // A rejected step shrinks the trust region aggressively. Backing off by a
@@ -909,7 +913,14 @@ bool Solver::align(Isometry3d& T) {
       // No damped step decreases the cost any more: stationary point. A
       // rejected trial only ever wrote to H_trial/b_trial, so H,b still belong
       // to the current pose.
-      converged = true;
+      //
+      // A cloud with no usable correspondence at all (every point identical, or
+      // every point outside the map) is stationary from the first pass - there is
+      // nothing to decrease. That is not convergence: the 6-DOF system has no
+      // support, so reporting `converged` there made a 50 mm-error solve with 0
+      // contributions look like a finished one (measured in the round-22 matrix).
+      converged = (stats.effective > 0);
+      pose_stable = converged;
       break;
     }
     if (converged) break;
@@ -921,6 +932,10 @@ bool Solver::align(Isometry3d& T) {
   // loop keeps them, precisely so that the next step can reuse them). The old
   // code re-linearised here, which cost one extra pass per level for values it
   // already had.
+  // A stationary point or a plateau is only meaningful if something contributed:
+  // with no correspondence the pose never moved because it could not.
+  pose_stable = pose_stable && stats.effective > 0;
+  result_.pose_stable = pose_stable;
   result_.final_cost = cost;
   result_.effective_points = stats.effective;
   result_.point_plane_points = stats.point_plane;

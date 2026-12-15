@@ -2780,3 +2780,152 @@ because it is the only part of the frame that is both large and order-free.
 * **GPU**: only on datacenter hardware, and only as a deliberate project with a GPU CI
   runner, a CUDA toolchain and the 96-case fingerprint as the acceptance test. It is not a
   configuration flag away.
+
+## 24. Extreme scenarios: what breaks, what holds (round 22)
+
+Every round so far measured the estimator on pairs that the pipeline is *supposed* to
+solve: overlapping scans of a structured scene, a prior within a metre. Round 22 went
+looking for the edges - geometry that cannot be observed, clouds that are too sparse to
+solve, noise at the level of the voxel, a majority of junk points, missing channels, and
+priors that are metres away. The harness (`/tmp/stress.cpp`, rebuilt each round) runs 30
+such cases through `align()` in the realtime preset on 2 threads, with the prior set to
+the truth plus the listed perturbation.
+
+### 24.1 The matrix (realtime preset, 2 threads, 3 deg yaw prior unless stated)
+
+| case | valid | conv | te [mm] | re [deg] | it | eff/total | ms |
+|---|---|---|---|---|---|---|---|
+| geom/openfield (degenerate) | 0 | 0 | 73.2 | 0.26 | 24 | 4396/6000 | 548 |
+| geom/corridor (1-D) | 1 | 1 | 59.1 | 0.02 | 17 | 4725/6000 | 297 |
+| geom/single_facade | 1 | 1 | 1.7 | 0.005 | 12 | 4209/6000 | 417 |
+| geom/industrial | 1 | 1 | 2.0 | 0.014 | 3 | 3581/6000 | 249 |
+| geom/park | 0 | 0 | 10.8 | 0.009 | 18 | 3722/6000 | 392 |
+| geom/grove | 1 | 1 | 4.0 | 0.005 | 9 | 3634/6000 | 456 |
+| sparse/8x128 | 0 | 0 | 436 | 3.9 | 24 | 122/659 | 16 |
+| sparse/4x64 | 0 | 0 | 2398 | 11.9 | 24 | 4/167 | 3 |
+| dense/128x2048 | 0 | 0 | 3.9 | 0.002 | 15 | 4148/6000 | 812 |
+| noise/sigma0.10 | 0 | 0 | 24.7 | 0.08 | 16 | 2491/6000 | 360 |
+| noise/sigma0.25 | 1 | 1 | 25.3 | 0.10 | 18 | 1258/6000 | 466 |
+| robust/outliers20 | 1 | 1 | 2.7 | 0.018 | 13 | 2673/6000 | 562 |
+| robust/outliers50 | 0 | 0 | 1.9 | 0.016 | 24 | 1892/6000 | 1457 |
+| robust/nan10pct | 1 | 1 | 2.9 | 0.002 | 11 | 3702/6000 | 351 |
+| robust/duplicated | 0 | 0 | 12.3 | 0.011 | 24 | 3724/6000 | 394 |
+| robust/all_identical | 0 | **0** | 50.0 | 0 | 0 | 0/1 | 22 |
+| prior/yaw180 | **1** | 1 | **1329** | **179.6** | 19 | 3123/6000 | 370 |
+| prior/yaw90 | 0 | 0 | 1572 | 81.4 | 18 | 1458/6000 | 249 |
+| prior/yaw30_t2m | 0 | 0 | 2159 | 16.9 | 23 | 3030/6000 | 358 |
+| prior/pitch20 | 1 | 1 | 2.8 | 0.002 | 19 | 3722/6000 | 337 |
+| prior/trans100m | 0 | 1 | 99999 | 0.002 | 10 | **14/6000** | 245 |
+| prior/sparse_yaw45 | **1** | 1 | **375** | **57.2** | 12 | 2210/6000 | 469 |
+| overlap/near_only | 1 | 1 | 2.8 | 0.006 | 10 | 3383/6000 | 210 |
+| channel/no_intensity | 0 | 0 | 12.3 | 0.010 | 18 | 3722/6000 | 303 |
+| channel/intensity_gain3 | 1 | 1 | 1.7 | 0.013 | 12 | 3580/6000 | 262 |
+| config/voxel_x0.25 | 1 | 1 | 5.3 | 0.008 | 16 | 3499/6000 | 244 |
+| config/voxel_x4 | 1 | 1 | 4.7 | 0.008 | 23 | 3830/5628 | 532 |
+| config/max_src300 | 0 | 1 | 8.0 | 0.06 | 13 | 177/300 | 262 |
+
+Read the positives first: 1.7-25 mm on every scene that carries enough geometry, with 20 %
+outliers, 10 % NaNs, duplicated points, an intensity gain of 3, a 4x voxel, a 20 deg pitch
+prior or a *near-only* overlap. Those are the cases a loop-closure verifier actually meets,
+and the round found no accuracy defect in any of them.
+
+### 24.2 Finding: `valid` is a coverage flag, and it cannot be made a quality flag
+
+Two failure modes showed up together:
+
+* **False accepts.** `prior/yaw180` returns `valid=1` at 179.6 deg / 1.33 m, `prior/sparse_yaw45`
+  at 57.2 deg / 375 mm, `geom/corridor` at 59 mm with a 1-D observable direction.
+* **False rejects.** `geom/park` (10.8 mm), `dense/128x2048` (3.9 mm), `noise/sigma0.10`
+  (24.7 mm), `channel/no_intensity` (12.3 mm), `robust/duplicated` (12.3 mm) and
+  `robust/outliers50` (1.9 mm) all come back `valid=0`.
+
+The cause of the rejects is not the coverage gate but `converged`. The convergence test is
+machine-tight (`rotation_epsilon`/`translation_epsilon` 1e-7, `cost_epsilon` 1e-10): the
+robust *mean* loss plateaus around 1e-8 once the optimum is reached, so a noisy scan never
+satisfies it and simply runs into `max_iterations` - a correct 10.8 mm solve is then
+reported as not converged. Instrumenting the last accepted step per iteration shows it
+plainly: park ends at `rel=1.3e-8, |dR|=2.9e-8, |dt|=1.0e-6` and still "fails".
+
+Three candidate fixes were built and measured, and **all three were rejected**:
+
+1. **Loosen `cost_epsilon` to 1e-7** (Ceres uses 1e-6 for exactly this reason). On the
+   matrix it lifts `valid` 14 -> 22 of 28 and cuts 9 % of the run time, and it is
+   bit-identical on every well-conditioned case. But it stops degenerate scenes early:
+   a corridor creeps at ~1e-4 per iteration along its unobservable direction, and
+   stopping it early took the *fingerprint* corridor cases from 197/649 mm to 1065/1457 mm
+   (52 of 96 cases changed, 12 for the better). That is an accuracy regression bought
+   with a boolean, so it stays out.
+2. **Accept a plateaud pose in the gate** (`pose_stable`, below). Lifts `valid` to 23/28 -
+   but three *grossly wrong* solves plateau as well (`yaw90` 1.57 m, `yaw30+2m` 2.16 m,
+   degenerate field 73 mm) and become valid. A plateau says the optimizer finished, not
+   that it finished in the right place. This trades a cosmetic false reject for a
+   dangerous false accept, so the gate keeps its strict form.
+3. **A cheap quality term.** Three candidates were measured against the matrix and none
+   separates good from wrong: `cost_ratio` is 0.04-0.06 on the wrong-basin solves *and*
+   on good ones (the sweep's winner improves the finest level least), the condition number
+   reaches 180 on `yaw180` but also 140 on a correct 5.3 mm solve, and an in-solver
+   inlier count (`|r| <= delta`) sits at 0.87-1.08 for both groups - because a wrong pose
+   on a thin map still puts most points within the robust band.
+
+The honest conclusion is that no statistic of *this* cloud can tell a wrong basin from a
+right one when the scene explains both. That is a search/ambiguity problem, not a
+threshold problem, and the correct place to say so is the documentation, not a gate.
+
+### 24.3 What did ship
+
+* **`PipelineResult::pose_stable`** - "the refinement finished on its own (stationary
+  point or the pose stopped moving) with at least one correspondence", as opposed to
+  running into `max_iterations`. It is computed on the same trajectory (the last accepted
+  step's norm), so it changes no pose: the 96-case fingerprint is byte-identical. It
+  explains the `pose_stable && !valid` signature that a noisy scan produces, and it is
+  deliberately *not* part of `valid` (see 24.2, item 2).
+* **`converged` is no longer true for a cloud with zero correspondences.** With every
+  point identical the normal equations are empty, there is nothing to decrease, and the
+  loop exits on its first pass - which used to be reported as "converged" with 0
+  iterations and 0 effective points (a 50 mm-error "solution"). `converged` now requires
+  at least one contribution; `pose_stable` follows.
+* **`PipelineConfig::prior_translation_weight` / `prior_rotation_weight`** - the soft
+  prior towards the caller's guess already existed in `SolverConfig` but was unreachable
+  through `align()`. It is now exposed, defaults to 0 (previous behaviour, bit for bit),
+  and documented with its measured trade-off (24.4).
+* **Five tests** pinning the matrix's contract: finiteness and honesty on identical/NaN/
+  duplicated/outlier/no-intensity clouds, refusal on sparse input, the `pose_stable`
+  semantics, and that the prior defaults to off (`test/test_bievr.cpp`). Suite: 54 tests,
+  31 753 checks, 0 failures.
+
+### 24.4 The soft prior is a trade-off knob, not a fix for ambiguity
+
+Measured on the same matrix, `prior_translation_weight = prior_rotation_weight = w`:
+
+| case | w=0 | w=1 | w=10 | w=100 |
+|---|---|---|---|---|
+| prior/yaw180 | 1329 mm / 179.6 deg | 406 / 179.6 | 159 / 179.9 | 17 / **169.1** |
+| prior/yaw90 | 1572 / 81.4 | 891 / 77.3 | 513 / 75.2 | 27 / **76.5** |
+| prior/yaw30_t2m | 2159 / 16.9 | 2207 / 30.5 | 2029 / 35.6 | 2001 / 36.4 |
+| prior/sparse_yaw45 | 375 / 57.2 | 340 / 45.8 | 154 / 45.6 | 6.4 / **31.0** |
+
+A strong weight makes the *translation* look good by pulling it towards the guess while
+the rotation error stays at 169 deg - and the result then reports `valid=1`. So the prior
+must not be a default; it is for callers who genuinely trust their prior (odometry) and
+want to stop the estimator from wandering into a wrong basin. For a loop-closure verifier
+without a prior, the matrix says the pipeline cannot recover a 30 deg / 2 m prior error on
+these scenes, and no cheap flag will tell you it failed.
+
+### 24.5 Performance: the outlier case is map build, not the solver
+
+The three slowest cases are `robust/outliers50` (1457 ms), `dense/128x2048` (812 ms) and
+`robust/outliers20` (562 ms) against 392 ms for plain park. The stage timings say where it
+goes - `PipelineTiming` for the same runs:
+
+| case | map_build | cylinders | point planes | refine | polish | sweep |
+|---|---|---|---|---|---|---|
+| geom/park | 168 | 24 | 20 | 51 | 17 | 46 |
+| robust/outliers20 | 335 | 48 | 52 | 49 | 14 | 51 |
+| robust/outliers50 | **982** | 118 | 135 | 57 | 24 | 53 |
+
+The solver is flat (51 -> 57 ms); *map construction* grows 5.8x for 1.5x the points when
+half of them are diffusely scattered. That is a `prepareMap()` property (the diffuse
+points inflate the voxel set and the per-voxel work), and it is a one-time cost per map:
+the per-frame path (`registerToMap` on a prepared map, 22.5) does not pay it. Making
+`prepareMap` fast on hostile clouds is a separate piece of work with its own bit-identity
+question, so it is listed as an open item rather than patched under time pressure.

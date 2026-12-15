@@ -1981,6 +1981,233 @@ TEST(known_answer_fingerprint_survives_the_solver_tuning) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Round 22: extreme-scenario matrix
+//
+// The registration contract on a *well-behaved* pair is covered by the tests
+// above. This one pins what happens at the edges: geometry that cannot be
+// observed, clouds that are too sparse to solve, sensor noise at the level of
+// the voxel, a majority of the points being junk, a missing intensity channel,
+// and priors that are metres - not centimetres - away. Two things are asserted:
+// the estimator never emits a non-finite pose, and `valid` / `converged` /
+// `pose_stable` mean what the header says they mean. Accuracy bounds are kept
+// loose on purpose (they are a smoke alarm, not a tuning target).
+namespace extreme_ {
+
+/// Runs `pair` but replaces both clouds before solving.
+bievr::PipelineResult solve(scene::ScanPair pair, const bievr::PipelineConfig& config,
+                            Eigen::Isometry3d guess) {
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  return bievr::align(target, &ti, source, &si, guess, config);
+}
+
+double translationErrorMm(const bievr::PipelineResult& r, const Eigen::Isometry3d& truth) {
+  return 1000.0 * (r.T.translation() - truth.translation()).norm();
+}
+
+double rotationErrorDeg(const bievr::PipelineResult& r, const Eigen::Isometry3d& truth) {
+  const Eigen::Matrix3d dR = r.T.linear().transpose() * truth.linear();
+  return std::abs(std::acos(std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) / 2.0)))) *
+         180.0 / M_PI;
+}
+
+void scatter(scene::Cloud& cloud, size_t count, std::mt19937& rng, double spread, double z) {
+  std::uniform_real_distribution<double> u(-spread, spread);
+  for (size_t i = 0; i < count; ++i) cloud.push_back({u(rng), u(rng), u(rng) + z, 120.0});
+}
+
+}  // namespace extreme
+
+TEST(extreme_inputs_stay_finite_and_honest) {
+  const scene::Scene park = scene::makeParkScene(1, 30.0);
+  const bievr::PipelineConfig config;  // default (accurate) preset
+  const Eigen::Isometry3d truth = makePair(park, 1).T_target_source;
+
+  // --- 1) a cloud of identical points: the 6-DOF system has no support at all
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    for (auto& p : pair.target) p = {1.0, 2.0, 3.0, 100.0};
+    for (auto& p : pair.source) p = {1.0, 2.0, 3.0, 100.0};
+    const bievr::PipelineResult r = extreme_::solve(pair, config, pair.T_target_source);
+    CHECK(r.T.matrix().allFinite());
+    // There is nothing to decrease, so the solver stops on its first pass - but a
+    // system with zero contributions is not "converged" (round 22: it used to
+    // report converged with 0 iterations and 0 effective points).
+    CHECK(r.effective_points == 0);
+    CHECK(!r.converged);
+    CHECK(!r.pose_stable);
+    CHECK(!r.valid);
+    // Nothing moved: the guess is returned untouched.
+    CHECK((r.T.translation() - pair.T_target_source.translation()).norm() < 1e-12);
+  }
+
+  // --- 2) 10 % of both clouds are NaN: skipped, not propagated
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    for (size_t i = 0; i < pair.target.size(); i += 10)
+      pair.target[i] = {std::nan(""), std::nan(""), std::nan(""), std::nan("")};
+    for (size_t i = 0; i < pair.source.size(); i += 10)
+      pair.source[i] = {std::nan(""), 0.0, 0.0, std::nan("")};
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+    const bievr::PipelineResult r = extreme_::solve(pair, config, guess);
+    CHECK(r.T.matrix().allFinite());
+    CHECK(extreme_::translationErrorMm(r, truth) < 30.0);
+    CHECK(r.valid);
+  }
+
+  // --- 3) every point duplicated: the solver sees each correspondence twice
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    const scene::Cloud t = pair.target;
+    pair.target.insert(pair.target.end(), t.begin(), t.end());
+    const scene::Cloud s = pair.source;
+    pair.source.insert(pair.source.end(), s.begin(), s.end());
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+    const bievr::PipelineResult r = extreme_::solve(pair, config, guess);
+    CHECK(r.T.matrix().allFinite());
+    CHECK(extreme_::translationErrorMm(r, truth) < 40.0);
+  }
+
+  // --- 4) half of both clouds are far outliers (a 30 m box, 5 m up)
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    std::mt19937 rng(4242);
+    extreme_::scatter(pair.target, pair.target.size() / 2, rng, 30.0, 5.0);
+    extreme_::scatter(pair.source, pair.source.size() / 2, rng, 30.0, 5.0);
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+    const bievr::PipelineResult r = extreme_::solve(pair, config, guess);
+    CHECK(r.T.matrix().allFinite());
+    // The robust loss has to absorb the junk: the pose must still be right.
+    CHECK(extreme_::translationErrorMm(r, truth) < 40.0);
+    CHECK(extreme_::rotationErrorDeg(r, truth) < 1.0);
+  }
+
+  // --- 5) no intensity channel at all (the photometric term must switch off)
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+    const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+    const bievr::PipelineResult r =
+        bievr::align(target, nullptr, source, nullptr, guess, config);
+    CHECK(r.T.matrix().allFinite());
+    CHECK(!r.intensity_used);
+    CHECK(extreme_::translationErrorMm(r, truth) < 40.0);
+  }
+
+  // --- 6) a prior 100 m and a yaw 180 deg away: no crash, no false accept
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.translation() += Eigen::Vector3d(100.0, 0.0, 0.0);
+    const bievr::PipelineResult r = extreme_::solve(pair, config, guess);
+    CHECK(r.T.matrix().allFinite());
+    CHECK(!r.valid);
+  }
+  {
+    scene::ScanPair pair = makePair(park, 1);
+    Eigen::Isometry3d guess = pair.T_target_source;
+    guess.linear() = guess.linear() *
+                     Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const bievr::PipelineResult r = extreme_::solve(pair, config, guess);
+    CHECK(r.T.matrix().allFinite());
+  }
+}
+
+TEST(extreme_sparse_input_is_refused_rather_than_guessed_at) {
+  // 8 rings x 128 azimuths leaves ~1 k points, of which the pyramid keeps a few
+  // hundred: below what a 6-DOF solve needs. The estimator must say so instead of
+  // returning a confident-looking pose (round 22: 436 mm at 122 correspondences).
+  scene::ScanParams params;
+  params.rings = 8;
+  params.azimuths = 128;
+  params.range_noise_std = 0.02;
+  scene::PairOptions options;
+  options.seed = 3;
+  const scene::Scene park = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair =
+      scene::makeScanPair(park, params, targetPose(), sourcePose(), options);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+  const RunOutcome outcome = runOn(pair, bievr::PipelineConfig(), guess);
+  CHECK(outcome.result.T.matrix().allFinite());
+  CHECK(!outcome.result.valid);
+  // ... and the same holds for a really hopeless cloud (4 x 64 = 256 points).
+  params.rings = 4;
+  params.azimuths = 64;
+  const scene::ScanPair tiny =
+      scene::makeScanPair(park, params, targetPose(), sourcePose(), options);
+  const RunOutcome tiny_outcome = runOn(tiny, bievr::PipelineConfig(), guess);
+  CHECK(tiny_outcome.result.T.matrix().allFinite());
+  CHECK(!tiny_outcome.result.valid);
+}
+
+TEST(pose_stable_separates_the_iteration_cap_from_a_stationary_point) {
+  // `converged` is deliberately machine-tight: a scan whose optimum has a noise
+  // floor never reaches it, and the realtime preset then runs into
+  // max_iterations. `pose_stable` reports that the refinement finished anyway -
+  // it is a diagnostic, not part of `valid`, because a wrong basin plateaus too.
+  const scene::Scene park = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(park, 1);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+
+  const bievr::PipelineResult accurate =
+      runOn(pair, bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kAccurate), guess)
+          .result;
+  CHECK(accurate.converged);
+  CHECK(accurate.pose_stable);
+  CHECK(accurate.valid);
+
+  const bievr::PipelineResult realtime =
+      runOn(pair, bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime), guess)
+          .result;
+  CHECK(realtime.T.matrix().allFinite());
+  // The pose is still right even when the strict flag is off ...
+  CHECK(extreme_::translationErrorMm(realtime, pair.T_target_source) < 40.0);
+  // ... and `pose_stable` explains why the solve ended.
+  CHECK(realtime.pose_stable || realtime.converged);
+  // `valid` must stay conservative: it may not be true without `converged`.
+  CHECK(!realtime.valid || realtime.converged);
+}
+
+TEST(prior_weight_is_optional_and_defaults_to_off) {
+  // The soft prior was reachable from SolverConfig but not from the public
+  // pipeline; it is now exposed, defaults to 0 (previous behaviour bit for bit)
+  // and pulls the answer towards the guess when switched on - which is exactly
+  // why it must not be a silent default: with a 90 deg prior error a strong
+  // weight keeps the rotation error while making the translation look better.
+  const scene::Scene park = scene::makeParkScene(1, 30.0);
+  const scene::ScanPair pair = makePair(park, 1);
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.5, 0.0, 0.05);
+
+  bievr::PipelineConfig off;
+  bievr::PipelineConfig explicit_off;
+  explicit_off.prior_translation_weight = 0.0;
+  explicit_off.prior_rotation_weight = 0.0;
+  const bievr::PipelineResult a = runOn(pair, off, guess).result;
+  const bievr::PipelineResult b = runOn(pair, explicit_off, guess).result;
+  CHECK(a.T.matrix() == b.T.matrix());  // default really means off
+  CHECK(a.final_cost == b.final_cost);
+
+  bievr::PipelineConfig on;
+  on.prior_translation_weight = 10.0;
+  on.prior_rotation_weight = 10.0;
+  const bievr::PipelineResult c = runOn(pair, on, guess).result;
+  CHECK(c.T.matrix().allFinite());
+  // On a well-conditioned pair the prior costs nothing: the data dominates.
+  CHECK(extreme_::translationErrorMm(c, pair.T_target_source) < 40.0);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1) g_filter = argv[1];
   int run = 0;

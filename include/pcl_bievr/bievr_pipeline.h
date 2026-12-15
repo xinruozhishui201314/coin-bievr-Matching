@@ -52,6 +52,7 @@ struct LevelReport {
   double final_cost = 0.0;     ///< mean robust loss at the level exit pose
   double correspondence_ratio = 0.0;
   int effective_points = 0;
+  bool pose_stable = false;  ///< see SolverResult::pose_stable
 };
 
 /// Speed/accuracy operating points. `kAccurate` is the default (every knob at its
@@ -115,6 +116,23 @@ struct PipelineConfig {
   /// 30 k budget and no polish, radius 1 was the better choice - the two knobs
   /// interact, re-measure if you change one of them.
   int smooth_radius = 2;
+  /// Soft prior towards the guess the caller passes in. The residual is the
+  /// SE(3) tangent of T_guess^-1 * T, so a translation weight of w adds
+  /// 0.5 * w * |dt|^2 / n to the mean loss - i.e. the term competes with the
+  /// *mean* point residual, not with their sum (see SolverConfig). 0 = off, which
+  /// is the previous behaviour for every caller.
+  ///
+  /// Use it when the caller genuinely trusts its prior (odometry), to stop the
+  /// estimator wandering into a wrong basin. It does *not* resolve an ambiguous
+  /// scene: with a 180 deg prior error a weight of 100 pulls the translation back
+  /// to 17 mm while the rotation stays 169 deg off, and the result then reports
+  /// valid - the term wins by overriding the data, not by finding a better match.
+  /// The measured table (30 / 45 / 90 / 180 deg prior errors, w = 0/1/10/100) is
+  /// in docs/REVIEW.md 24.4; keep it off for a verifier without a prior.
+  double prior_translation_weight = 0.0;
+  /// Rotation axis of the same term [1], see prior_translation_weight.
+  double prior_rotation_weight = 0.0;
+
   /// Weight of the plane-only fallback (see SolverConfig::plane_fallback_weight).
   /// The residual is the point-to-plane distance to the finest patch that
   /// contains the point, used for the points whose pixel is not resolved - which
@@ -417,12 +435,21 @@ struct PipelineTiming {
 struct PipelineResult {
   Isometry3d T = Isometry3d::Identity();
   bool converged = false;  ///< the finest level reached a stationary point
-  bool valid = false;      ///< converged AND enough correspondences
+  bool valid = false;      ///< converged (strictly) AND enough correspondences
   bool intensity_used = false;
   int iterations = 0;              ///< sum over levels
   int effective_points = 0;        ///< at the finest level
   int total_points = 0;            ///< at the finest level
   double correspondence_ratio = 0.0;
+  /// The refinement finished on its own (stationary point, or the pose stopped
+  /// moving) with at least one correspondence - as opposed to running into
+  /// max_iterations. Set on the same trajectory as `converged`, so it never
+  /// moves a pose. A noisy scan plateaus at its noise floor and never meets the
+  /// machine-tight stationary-point epsilons, so `pose_stable && !valid` is the
+  /// normal signature of "the optimizer is done, only the strict gate refused
+  /// it". It is deliberately *not* part of `valid`: wrong-basin solves plateau
+  /// as well (measured, see docs/REVIEW.md 24).
+  bool pose_stable = false;
   /// Mean distance from the transformed source points to the closest target
   /// point [m] (PCL's fitness score, computed at voxel-resolution accuracy).
   double fitness_score = 0.0;

@@ -176,6 +176,16 @@ struct SolverConfig {
 
   double rotation_epsilon = 1e-7;      ///< [rad]
   double translation_epsilon = 1e-7;   ///< [m]
+  /// Step below which the pose counts as *plateaued* [rad] / [m]. The epsilons
+  /// above are machine-tight on purpose: they must not stop a degenerate scene
+  /// that is still creeping along its unobservable direction (a corridor keeps
+  /// improving at ~1e-4 per iteration, and stopping it early cost 0.9 m of
+  /// accuracy - measured). A noisy scan, in contrast, plateaus with steps of
+  /// 1e-8 rad and then runs into max_iterations with converged=false, which used
+  /// to report a *correct* 10.8 mm solve as invalid. These looser thresholds only
+  /// decide that flag: they never stop an iteration, so no pose moves.
+  double plateau_rotation_epsilon = 1e-4;
+  double plateau_translation_epsilon = 1e-4;
   double cost_epsilon = 1e-10;         ///< relative cost improvement to stop
 
   /// Project the LM update onto the well conditioned subspace of H. Directions
@@ -222,6 +232,15 @@ struct SolverConfig {
 struct SolverResult {
   bool converged = false;
   bool valid = false;  ///< converged AND enough correspondences
+  /// True when the pose stopped moving (last accepted step below
+  /// plateau_*_epsilon) or the loop hit a stationary point, and at least one
+  /// correspondence contributed. Set on the *same* trajectory as `converged`, so
+  /// it never changes a pose. A noisy scan plateaus at its noise floor and never
+  /// reaches the machine-tight stationary-point epsilons, so this is what
+  /// distinguishes "the refinement finished" from "it ran into max_iterations".
+  /// It is deliberately *not* what `SolverResult::valid` is computed from: a
+  /// wrong-basin solve plateaus too (measured, docs/REVIEW.md 24).
+  bool pose_stable = false;
   int iterations = 0;
   int effective_points = 0;      ///< points with a geometric correspondence
   int point_plane_points = 0;    ///< of which took the per-point (k-NN) plane
