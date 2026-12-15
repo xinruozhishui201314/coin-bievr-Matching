@@ -59,12 +59,11 @@ int NearestNeighborIndex::buildRecursive(int begin, int end) {
       const Vector3d extent = node.max - node.min;
       if (extent(1) > extent(axis)) axis = 1;
       if (extent(2) > extent(axis)) axis = 2;
+      // (mid is only used to partition; the split value itself is not stored.)
       std::nth_element(indices_.begin() + begin, indices_.begin() + mid, indices_.begin() + end,
                        [this, axis](uint32_t a, uint32_t b) {
                          return (*points_)(axis, a) < (*points_)(axis, b);
                        });
-      node.axis = axis;
-      node.split = (*points_)(axis, indices_[static_cast<size_t>(mid)]);
     }
   }
   if (leaf) return node_id;

@@ -2060,3 +2060,129 @@ Two readings matter:
 3. **A prepared map as a serialised object** (build once per submap, ship it to a
    matcher thread): the handle is already self-contained except for the two Eigen
    matrices it points its indexes into.
+
+## 17. Round 15: telling "slow arithmetic" from "waiting for memory"
+
+The brief for this round was compute-principle speed without accuracy loss, parallel
+where warranted, GPU where warranted. The honest outcome: **two bit-identical
+changes survived, six were measured and rejected, and no CUDA backend was shipped**
+- because the arithmetic was never the problem, and because this host has no device
+to verify one on.
+
+### 17.1 Where the time actually is
+
+Stage table (accurate preset, 2 threads, 64x1024 scans, median of 3; ms):
+
+| scene | wall | map build | target cyl | source cyl | plane index | refine | polish | sweep | metrics |
+|---|---|---|---|---|---|---|---|---|---|
+| park/1 | 857 | 202 | 6.8 | 7.1 | 5.7 | 603 | 175 | 426 | 14.8 |
+| park/5 | 1314 | 438 | 27.7 | 7.1 | 22.1 | 751 | 293 | 497 | 44.6 |
+| grove/1 | 905 | 172 | 11.1 | 9.2 | 11.0 | 665 | 246 | 494 | 18.3 |
+| corridor/5 | 1074 | 331 | 18.5 | 0.0 | 20.9 | 586 | 212 | 393 | 89.3 |
+
+The shape of the budget matters more than any single row: on the accurate preset the
+**hypothesis sweep is 70% of the refinement and 50% of the frame** - two candidate
+hypotheses refined through the full pyramid, each with its own tight polish. That is
+exactly the part rounds 12 and 13 proved cannot be trimmed without buying accuracy.
+
+Inside one linearisation, `rdtsc` region counters (temporary instrumentation, removed
+again) gave the cycle sum over both threads; divided by the thread count that is
+approximately the wall share:
+
+| region | cycles | ~wall share |
+|---|---|---|
+| k-NN plane query (`planeAt` -> `nearest`/`nearestK`) | 54.6% | 27% |
+| cascade (`resolveFast` + masked bilinear sampling) | 51.1% | 26% |
+| cylinder term (grid lookup + residual) | 13.8% | 7% |
+| intensity term | 9.3% | 4.7% |
+| plane-fallback block itself | 4.8% | 2.4% |
+| thread creation (excluding join) | 1.4% | 0.7% |
+
+Kernel micro-benchmarks (30k points, 8-point leaves, `max_distance = 0.5`) then priced
+the individual calls: `nearest` **460 ns** per query while visiting only **14 nodes,
+1.3 leaves and 9.6 points**; `nearestK(15)` 1.4 us (paid once per target point, there
+is a state cache); `resolveFast` 25 ns; the masked sampler 52 ns.
+
+460 ns for 14 node visits is the whole story: a node is 72 L2/L3-missing bytes, the
+tree is 2.2 MB (the machine has 1 MB of L2), and the descent is a **dependent chain** -
+the next address comes out of the previous load. No amount of "compute less" helps;
+only "wait less" or "wait concurrently" does.
+
+### 17.2 What was kept
+
+1. **Node 72 -> 64 bytes.** `NearestNeighborIndex::Node` stored `axis` and `split`,
+   which the traversal never reads (the bounding boxes do all the pruning). Dropping
+   them makes a node exactly one cache line and the tree 1.9 MB: 503/489 -> 452/441 ns
+   per query (-6%).
+2. **Duplicate `resolveFast` removed.** The first map of the cascade and both fallback
+   branches (plane fallback, structure fallback) ask the *same* map for the *same*
+   point; `resolveFast` is pure, so the cascade's result is kept and reused, saving
+   one or two hash probes per point that reaches a fallback.
+
+Both are "same arithmetic, less redundant work", so the results are bit-identical - and
+that is *verified*, not argued (17.4).
+
+### 17.3 What was rejected, with the numbers that rejected it
+
+| change | expectation | measurement | verdict |
+|---|---|---|---|
+| scalar arithmetic + per-axis early-out in the k-d traversal | fewer ops | 532 -> **614 ns** per query (+15%), +13% CPU end to end | reverted |
+| leaf-gather prefetch | hide 8 misses | 456 -> 456 ns | reverted |
+| child-node prefetch | hide 1 miss/level | 480 vs 475 ns | reverted |
+| scalar neighbour distances in `resolveFast` | no temporaries | 26.2 vs 25.3 ns | reverted |
+| raw-pointer masked sampler | -30% | 51.0 vs 52.3 ns | reverted |
+| open-addressing table for `gridThin` | -40% hashing | **+3..5% CPU** (sorting 40-byte pairs instead of 8-byte keys) | reverted |
+| `-flto` | cross-TU inlining | no change (1450 vs 1460 ms) | not enabled |
+| `-O3` | - | -2.4% CPU | kept (CMake `Release` already used it) |
+
+The prefetch results are worth recording: prefetching does nothing here because the
+chain is "child address depends on the parent's comparison", not "load is late". Only
+interleaving *several queries* breaks that chain (17.5).
+
+### 17.4 Verification
+
+* **Bit-identical.** The 100-case fingerprint battery (5 scenes x 10 configs x 2 initial
+  guesses, including corridor/openfield and all three presets) prints the 17-digit pose,
+  quaternion, costs, degeneracy diagnostics, plane/cylinder counts and every level
+  report: the new code at `-O3` and the round-14 baseline at `-O2` differ in **zero
+  bytes**. That is stronger than reproducing the 3-seed accuracy table - identical
+  results imply identical accuracy.
+* **49 tests / 31 003 checks, 0 failures**. The new
+  `known_answer_fingerprint_survives_the_solver_tuning` writes the 17-digit pose, the
+  final cost, the iteration count and two correspondence diagnostics of four cases
+  (park accurate, park realtime, corridor, open field) into the suite and compares them
+  with `==`, so a one-ulp drift in a later round has to be a deliberate edit of the
+  reference rather than something nobody noticed. ASan+UBSan clean on `scan_to_map`
+  (1 166 checks) and `repeated_alignment` (100 checks).
+* **A/B at the same `-O3`, two interleaved rounds, medians of process CPU time and wall
+  clock**: park/1 -8.2% CPU / -8.0% wall, park/5 -4.4% / -3.5%, grove/1 -5.1% / -5.0%,
+  corridor/5 -2.0% / -1.0%. Wall clock on this 2-core shared host jitters by +-5%
+  (886 vs 869 ms for the same binary), so the judgement is made on `getrusage` CPU time.
+
+### 17.5 Parallelism and GPU, answered quantitatively
+
+Thread scaling 1 -> 2 threads: park/1 1.66x, park/5 1.73x, grove/1 1.80x,
+corridor/5 1.80x. Amdahl says ~9% of the work is serial (map-build serial segments,
+cylinder extraction, plane-index construction, reduction), so perfecting the rest of the
+parallel fraction is worth 4-5% on this host. The solver is already at 91% parallel
+efficiency: there is nothing left to "add parallelism" to.
+
+The GPU-suitable share is the map build (24-33% of a one-shot run), metrics (1.7-3.5%)
+and cylinder extraction (~1%) - 15-35% end to end, and *zero* of the per-frame cost in
+the round-14 reuse path except metrics (~3%), because the map build is amortised there.
+The solver (65-75%) is a dependent pointer chase, not data parallelism: moving it to a
+device means re-laying the correspondence structure as SoA and batching queries
+(VAN-ICP-style voxel dilation), i.e. a rewrite. Amdahl bound: even a free GPU gives
+<=1.2-1.5x one-shot and <=1.03x per frame. This host has no CUDA device and no `nvcc`,
+so shipping a CUDA backend would mean shipping unbuilt, unverified code - which the
+project's "no unverified behaviour change" rule forbids. The design lives in 13.15.5 of
+`docs/计算逻辑详解.md` instead of in the tree.
+
+### 17.6 What is left
+
+1. **Batched multi-query k-d descent** (17.1: 27% of the solver is 14 serial misses per
+   query). Interleave N queries, one stack each: identical visit order per query,
+   therefore bit-identical, expected 27% -> 14% and -10..13% per frame. This is the one
+   remaining large lever that keeps the results bit-identical.
+2. The sweep's coarse-level ranking (16.6 item 1) is still the largest *accuracy-neutral*
+   budget item, and still blocked on a cheap-but-equivalent ranking criterion.

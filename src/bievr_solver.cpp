@@ -399,8 +399,18 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     double grad_y = 0.0;
     double u = 0.0;
     double v = 0.0;
-    for (const VoxelMap* candidate_map : maps_) {
+    // The finest map is the first candidate of the cascade and both fallbacks
+    // below ask the very same map for the very same point again; resolveFast is
+    // pure, so the voxel is kept and reused instead of re-hashed.
+    const Voxel* fine_voxel = nullptr;
+    bool fine_resolved = false;
+    for (size_t m = 0; m < maps_.size(); ++m) {
+      const VoxelMap* candidate_map = maps_[m];
       const Voxel* candidate = candidate_map->resolveFast(p_W);
+      if (m == 0) {
+        fine_voxel = candidate;
+        fine_resolved = true;
+      }
       if (candidate == nullptr || !candidate->planar) continue;
       const Vector3d p_img_c = candidate->T_C_W * p_W;
       const double inv_px_c = candidate_map->invPixelSize();
@@ -443,7 +453,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       //     estimate as accurate as a full point-to-plane solve.
       if (config_.plane_fallback_weight > 0.0 && !maps_.empty()) {
         const VoxelMap* plane_map = maps_.front();
-        const Voxel* plane_voxel = plane_map->resolveFast(p_W);
+        const Voxel* plane_voxel = fine_resolved ? fine_voxel : plane_map->resolveFast(p_W);
         if (plane_voxel != nullptr && plane_voxel->planar) {
           const Vector3d normal = plane_voxel->normal();
           const double r_plane = normal.dot(p_W - plane_voxel->centroid());
@@ -487,7 +497,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           (config_.structure_max_voxel <= 0.0 ||
            maps_.front()->voxelSize() <= config_.structure_max_voxel)) {
         const VoxelMap* fine_map = maps_.front();
-        const Voxel* cell = fine_map->resolveFast(p_W);
+        const Voxel* cell = fine_resolved ? fine_voxel : fine_map->resolveFast(p_W);
         if (cell != nullptr && cell->observed &&
             cell->num_points >= static_cast<size_t>(config_.structure_min_points)) {
           const Vector3d d = p_W - cell->centroid();

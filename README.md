@@ -60,6 +60,14 @@ reg.align(prior);                   // Eigen::Isometry3d
   and every following frame is registered against it with `registerToMap()` -
   bit-identical results, 1.2-2.1x per frame on the accurate preset and
   1.9-4.0x on the realtime preset (`docs/REVIEW.md` 16).
+* **Compute-principle tuning (round 15)**: the solver was profiled down to the
+  kernel - k-NN plane queries 27 %, correspondence cascade 26 %, cylinder term 7 % of
+  a frame - and it is *memory-latency* bound (a k-d query costs 460 ns for only 14
+  dependent cache misses). Two bit-identical fixes survived: 64-byte tree nodes and
+  de-duplicated voxel probes, -8.2 % CPU / -8 % wall on park/1 with byte-identical
+  results over a 100-case battery. Six measured-and-rejected experiments, the
+  thread-scaling numbers and the quantitative reason no CUDA backend is shipped are
+  in `docs/REVIEW.md` section 17.
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.

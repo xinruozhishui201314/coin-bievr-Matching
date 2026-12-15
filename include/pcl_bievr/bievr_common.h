@@ -240,13 +240,15 @@ class NearestNeighborIndex {
   size_t countWithin(const Matrix3X& queries, double max_distance) const;
 
  private:
+  // 64 bytes exactly: a node visit is then a single cache line, and the whole
+  // tree of a 30k-point cloud stays close to L2. The split axis and value are
+  // not stored - the traversal never reads them (the bounding boxes do the
+  // pruning), and dropping them is what makes the node fit one line.
   struct Node {
     int begin = 0;   ///< first index in indices_
     int end = 0;     ///< one past the last index
     int left = -1;   ///< child node ids, -1 for leaves
     int right = -1;
-    int axis = 0;
-    double split = 0.0;
     Eigen::Vector3d min = Eigen::Vector3d::Zero();
     Eigen::Vector3d max = Eigen::Vector3d::Zero();
   };
