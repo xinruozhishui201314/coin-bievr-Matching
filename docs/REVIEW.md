@@ -2609,3 +2609,80 @@ and per-level reports). Baselines are produced by building the *previous commit*
 pristine directory (`git archive HEAD | tar -x -C /tmp/head`), so the check does not
 depend on any stored file. Results this round: 50 tests / 31 718 checks, 0 failures, and
 the 96-case fingerprint identical to `6d94bf2`.
+
+## 22. Three-phase + batched k-NN: built, measured, cancelled (round 20)
+
+### 22.1 What was built
+
+`NearestNeighborIndex::nearestBatch(queries, count, max_distance, sq, idx)` - `count`
+single-nearest queries with one stack per query, advancing each query by one node visit
+in turn. Every query pops, prunes and scans exactly the nodes it would visit alone, so
+the answers (index and squared distance, ties included) are bit-identical to calling
+`nearest()` in a loop; only the instruction and memory streams interleave. It was
+verified against `nearest()` with `==` on 501 queries x 3 radii (1e9, 2.0, 0.35), on a
+cloud that mixes random points with a regular grid so that exact ties actually occur, and
+a micro-benchmark accumulated an identical sum of squared distances from both paths
+(`sink=147.942635802`, `65.4617054846` on the large run).
+
+### 22.2 What was measured
+
+Workload shaped like the plane index: points on three orthogonal planes (thinned map
+centroids), queries offset by +-5 cm from a surface point, radius 0.4 m, `-O3`.
+
+| index size | single-query loop | batch (8) | batch (4) | batch (2) |
+|---|---|---|---|---|
+| 20k points | 670 ns/query | 676 | - | - |
+| 200k points | 1097 ns/query | **1336** | **1139** | **1040** |
+
+**Batching is neutral at best and 20-27 % slower at the sizes that matter.** The
+traversal is simply not dominated by *dependent* misses: since round 17 the points are
+stored in tree order, so a leaf scan is three sequential streams (the gathers that used
+to cause the misses are gone), and the out-of-order engine already overlaps the remaining
+node fetch with the next comparison. Interleaving adds bookkeeping - eight 128-entry
+stacks, a per-round liveness pass, worse register pressure - and buys nothing.
+
+### 22.3 Why the three-phase refactor is therefore cancelled
+
+The three-phase split (cascade -> batched queries -> residual/Jacobian) existed for one
+reason: to let the plane queries be batched. With batching measured slower, the refactor
+would rewrite ~150 lines of the hot loop, duplicate the fallback chain (plane fallback /
+cylinder / PCA line-blob) into a second site and risk the exact decision and record order
+the fingerprint test checks - for zero or negative gain. It is not done.
+
+The `nearestBatch` primitive is reverted with it: a bit-identical but slower function
+with no caller is exactly the kind of unverified-for-purpose code this project does not
+keep. The numbers above are the deliverable, so that the idea is not re-attempted.
+
+### 22.4 Where the k-NN slice actually goes
+
+Two different costs share the "k-NN plane" bucket of 18.3:
+
+* `tree_.nearest(p)` per source point - the part the batch targeted, measured above.
+* `planeOf(id)` - the per-*target*-point plane fit (a k-nearest query plus a 3x3
+  symmetric eigen solve), cached in a per-point state array with an atomic claim. On the
+  one-shot `align()` path every touched map point pays it once, which is why the one-shot
+  numbers are so much worse than the per-frame reuse path: `PreparedMap` keeps the fit
+  cache, so a steady-state frame only pays the traversals.
+
+So the k-NN headroom that is left is not in the traversal's memory behaviour but in the
+fits - and those are already memoised. Anything further there changes correspondences.
+
+### 22.5 Where this leaves the optimisation programme
+
+Rounds 14-20 have taken the realtime frame from ~200 ms to ~103-149 ms by bit-identical
+means (map reuse, fewer redundant passes, thread pool, tree-order layout, two-phase
+linearise). Every remaining candidate has now been measured and rejected with numbers:
+
+| candidate | measured verdict |
+|---|---|
+| probe caches, prefetch, thin-cell table (16) | no change / +3-5 % |
+| `search_on_demand` gating (16) | 0/3 solves at a 20 deg prior |
+| parallel sweep scoring (17) | -2..+4 %, i.e. wash |
+| spatial reordering of the point loop (18) | **+11..13 % CPU** |
+| AVX2 transform kernel (19) | not bit-identical; and no speedup |
+| batched k-NN descent (20) | **+20..27 %** at 200k points |
+
+The remaining levers are not in this list because they are not equivalent: fewer points,
+fewer levels, one refinement instead of two, a cheaper step proposal, or an explicit
+accuracy trade. Or more cores: the direct refine and the sweep bucket are ~86 % of a
+frame and scale nearly linearly with threads.
