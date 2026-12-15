@@ -2310,6 +2310,192 @@ TEST(prior_weight_is_optional_and_defaults_to_off) {
   CHECK(extreme_::translationErrorMm(c, pair.T_target_source) < 40.0);
 }
 
+// ---------------------------------------------------------------------------
+// Round 26: the pure COIN-BIEVR configuration, and what the cascade does with it
+// ---------------------------------------------------------------------------
+namespace r26 {
+// corridor/2 with a realistic prior: the degenerate scene where the optional
+// models are load bearing.
+struct Case {
+  scene::ScanPair pair;
+  bievr::Matrix3X target;
+  bievr::Matrix3X source;
+  std::vector<double> ti;
+  std::vector<double> si;
+  Eigen::Isometry3d guess;
+};
+Case corridorCase() {
+  const scene::Scene corridor = scene::makeCorridorScene(4);
+  Case c;
+  c.pair = makePair(corridor, 2);
+  c.target = scene::toPointMatrix(c.pair.target);
+  c.source = scene::toPointMatrix(c.pair.source);
+  c.ti = scene::toIntensities(c.pair.target);
+  c.si = scene::toIntensities(c.pair.source);
+  // A realistic frame-to-map prior (0.3 m / 2 deg): with an exact prior the solve
+  // stops after one iteration and says nothing about conditioning.
+  Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
+  delta.translation() = Eigen::Vector3d(0.3, 0.15, 0.06);
+  delta.linear() = Eigen::AngleAxisd(2.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  c.guess = delta * c.pair.T_target_source;
+  return c;
+}
+/// Share of the counted points that took the given branch of the cascade.
+double share(const bievr::CorrespondenceCounts& c, int64_t n) {
+  return c.total() > 0 ? static_cast<double>(n) / static_cast<double>(c.total()) : 0.0;
+}
+}  // namespace r26
+
+TEST(pure_coin_bievr_preset_switches_off_every_added_model) {
+  // "Only COIN-BIEVR" has to be a first-class operating point, not a comment in
+  // the docs: the three things this port adds to the paper (target cylinders,
+  // source cylinders, the per-point k-NN plane) are all off, and nothing else is
+  // touched - the voxel machinery, the plane fallback and the preset's budget stay.
+  const bievr::PipelineConfig pure = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  const bievr::PipelineConfig rt = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  CHECK(!pure.use_cylinders);
+  CHECK(!pure.use_source_cylinders);
+  CHECK(!pure.use_point_planes);
+  CHECK(rt.use_cylinders && rt.use_point_planes);
+  CHECK(pure.plane_fallback_weight == rt.plane_fallback_weight);
+  CHECK(pure.voxel_size == rt.voxel_size);
+  CHECK(pure.max_iterations == rt.max_iterations);
+  CHECK(pure.preset == bievr::PipelinePreset::kAccurate);  // expanded, like makePreset
+
+  const r26::Case c = r26::corridorCase();
+  const bievr::PipelineResult r = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, pure);
+  CHECK(r.num_cylinders == 0);
+  CHECK(r.cylinder_points == 0);
+  CHECK(r.point_plane_points == 0);
+  CHECK(r.num_point_planes == 0);
+  CHECK(r.counts.cylinder == 0);
+  CHECK(r.counts.knn_plane == 0);
+  // ... and the same scene with the default preset does use them, i.e. the switch
+  // is what removed them (not a scene that has nothing to offer).
+  const bievr::PipelineConfig full = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  const bievr::PipelineResult rf = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, full);
+  CHECK(rf.num_point_planes > 0);
+}
+
+TEST(correspondence_counts_are_consistent_and_do_not_change_the_result) {
+  // The diagnostic that made section 28 possible: every source point is counted
+  // exactly once, the effective branches add up to the reported effective count,
+  // and switching the counters on cannot move a single bit.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig cfg = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  cfg.max_threads = 2;
+  const bievr::PipelineConfig off = cfg;
+  cfg.count_correspondences = true;
+  const bievr::PipelineResult with = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, cfg);
+  const bievr::PipelineResult without = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, off);
+
+  CHECK(with.T.matrix() == without.T.matrix());
+  CHECK(with.final_cost == without.final_cost);
+  CHECK(with.effective_points == without.effective_points);
+  CHECK(with.correspondence_ratio == without.correspondence_ratio);
+  CHECK(without.counts.total() == 0);  // zeros unless asked for
+
+  const bievr::CorrespondenceCounts& n = with.counts;
+  CHECK(n.total() == static_cast<int64_t>(with.total_points));
+  const int64_t effective = n.surface + n.plane_fallback + n.knn_plane + n.cylinder + n.line + n.blob;
+  CHECK(effective == static_cast<int64_t>(with.effective_points));
+  CHECK(n.unmatched > 0);
+  // A corridor is dominated by the plane fallback, not by resolved pixels.
+  CHECK(n.plane_fallback > n.surface);
+  // Per-branch residual magnitudes are only reported for branches that fired.
+  if (n.surface > 0) CHECK(n.abs_surface > 0.0);
+  if (n.knn_plane > 0) CHECK(n.abs_knn_plane > 0.0);
+}
+
+TEST(pure_mode_loses_a_third_of_the_cloud_to_the_same_geometry) {
+  // Root cause 1 (docs/REVIEW.md 28.4): COIN-BIEVR's residual exists only where a
+  // source point lands on a *planar voxel with a valid height-image pixel*. In a
+  // corridor most source points do neither, so the plane fallback carries them and
+  // the k-NN plane - fitted to the actual target neighbourhood - carries 20-30 %
+  // more. Switching it off therefore trades constraints for conditioning, not
+  // "detail": the measured signature is a jump in `unmatched` and in the condition
+  // number, with the pose still looking converged.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig full = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  full.max_threads = 2;
+  full.count_correspondences = true;
+  bievr::PipelineConfig pure = full;
+  pure.use_point_planes = false;
+  pure.use_cylinders = false;
+  pure.use_source_cylinders = false;
+
+  const bievr::PipelineResult a = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, full);
+  const bievr::PipelineResult b = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, pure);
+  const double un_full = r26::share(a.counts, a.counts.unmatched);
+  const double un_pure = r26::share(b.counts, b.counts.unmatched);
+  CHECK(a.counts.knn_plane > 0);
+  CHECK(b.counts.knn_plane == 0);
+  CHECK(un_pure > un_full + 0.10);  // at least 10 points of percentage
+  CHECK(un_pure > 0.40);            // and the pure mode leaves > 40 % behind
+  CHECK(b.effective_points < a.effective_points - 500);
+  // Note what does *not* move: the condition number measured 148.7 -> 124.5 on
+  // this pair, i.e. dropping 1300 points did not make the linear system worse
+  // conditioned - the points that were removed carried little information per
+  // unit weight. Coverage, not conditioning, is the measurand here.
+}
+
+TEST(the_planarity_gate_is_a_defensive_deviation_that_costs_constraints) {
+  // Root cause 2 (docs/REVIEW.md 28.4): COIN-BIEVR builds a height image for any
+  // voxel with enough points; this port additionally demands a *2-D* PCA patch
+  // (VoxelMapConfig::use_planarity_check, default on) and drops everything else
+  // from both the surface path and the plane fallback. Turning the gate off is
+  // therefore not a no-op: it hands back points - and with them the risk that a
+  // collinear patch contributes a meaningless normal, which is why the gate stays
+  // on by default.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig gated = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  gated.max_threads = 2;
+  gated.count_correspondences = true;
+  bievr::PipelineConfig ungated = gated;
+  ungated.use_planarity_check = false;
+
+  const bievr::PipelineResult a = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, gated);
+  const bievr::PipelineResult b = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, ungated);
+  const int64_t matched_a = a.counts.total() - a.counts.unmatched;
+  const int64_t matched_b = b.counts.total() - b.counts.unmatched;
+  CHECK(matched_b > matched_a);            // the gate really removes constraints
+  CHECK(b.counts.surface > a.counts.surface);
+  CHECK(b.effective_points > a.effective_points);
+  // The gate is not the whole story either: even without it a large share of the
+  // cloud stays unmatched, which is what the k-NN plane is for.
+  CHECK(r26::share(b.counts, b.counts.unmatched) > 0.30);
+}
+
+TEST(the_unstructured_fallback_is_the_missing_piece_of_the_pure_mode) {
+  // Root cause 3 (docs/REVIEW.md 28.4): the reference's "no plane -> point to
+  // point" fallback exists here as SolverConfig::line_weight (the unbiased
+  // point-to-line form) and is off by default. Turning it on in pure mode restores
+  // most of what the k-NN plane was buying on the degenerate scenes - the
+  // remaining question is bias, and 28.5 measures that it is a trade, not a free
+  // win (49/96 battery cases get worse, some catastrophically). The structural
+  // facts are what this test pins.
+  const scene::Scene field = scene::makeDegenerateFieldScene(3);
+  const scene::ScanPair pair = makePair(field, 2);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig pure = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  pure.max_threads = 2;
+  pure.count_correspondences = true;
+  bievr::PipelineConfig with_line = pure;
+  with_line.line_weight = 0.5;
+
+  const bievr::PipelineResult a = bievr::align(target, &ti, source, &si, pair.T_target_source, pure);
+  const bievr::PipelineResult b = bievr::align(target, &ti, source, &si, pair.T_target_source, with_line);
+  CHECK(a.counts.line == 0);
+  CHECK(b.counts.line > 0);
+  CHECK(b.counts.unmatched < a.counts.unmatched);
+  CHECK(b.effective_points > a.effective_points);
+  // 1-D voxels only, and only on the finest level (a 1-2 m sliver is not a line).
+  CHECK(b.counts.blob == 0);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1) g_filter = argv[1];
   int run = 0;

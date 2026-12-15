@@ -51,6 +51,15 @@ PipelineConfig PipelineConfig::makePreset(PipelinePreset which) {
   return config;
 }
 
+PipelineConfig PipelineConfig::makePureCoinBievr(PipelinePreset which) {
+  PipelineConfig config = makePreset(which);
+  // The three additions to COIN-BIEVR, all off (docs/REVIEW.md 27 and 28).
+  config.use_cylinders = false;
+  config.use_source_cylinders = false;
+  config.use_point_planes = false;
+  return config;
+}
+
 
 namespace {
 
@@ -680,6 +689,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     cfg.line_weight = config.line_weight;
     cfg.blob_weight = config.blob_weight;
     cfg.line_perp_weight = config.line_perp_weight;
+    cfg.count_correspondences = config.count_correspondences;
     // The unstructured (point-to-line) fallback is only meaningful on the finest
     // map: a 1-2 m voxel in an open field is a sliver, not a line.
     cfg.structure_max_voxel = level.voxel * 1.01;
@@ -793,6 +803,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.correspondence_ratio = polished.correspondence_ratio;
       report.effective_points = polished.effective_points;
       report.pose_stable = polished.pose_stable;
+      report.counts = polished.counts;
       out.reports[0] = report;
     } else {
       T = T_before;
@@ -867,6 +878,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.correspondence_ratio = out.last.correspondence_ratio;
       report.effective_points = out.last.effective_points;
       report.pose_stable = out.last.pose_stable;
+      report.counts = out.last.counts;
       out.reports[static_cast<size_t>(l)] = report;
     }
     // The tight polish works on the pyramid's pose and on `out` (last result and
@@ -1008,6 +1020,8 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   result.num_point_planes = point_planes.numPlanesValid();
   result.point_plane_ms = point_plane_ms;
   result.point_plane_points = best_solver_result.point_plane_points;
+  result.counts = best_solver_result.counts;
+  if (!best_reports.empty()) result.counts = best_reports.front().counts;
   if (cylinder_ptr != nullptr) {
     // How many of the finest level's source points land on a cylinder surface.
     // Gated on the models *this frame used*, not on what the handle carries: a

@@ -75,6 +75,11 @@ struct SolverConfig {
   /// n^T (p - c) with the patch normal and centroid (no height image involved, so
   /// the curvature bias of a coarse image is not introduced). The weight is the
   /// square root of this factor times the robust weight; 0 disables the term.
+  /// Diagnostic switch: count which branch of the cascade each point took (see
+  /// CorrespondenceCounts). Off by default - it is bookkeeping inside the point
+  /// loop and the hot path pays for nothing it does not use. It never changes a
+  /// pose, a cost or any existing diagnostic.
+  bool count_correspondences = false;
   /// This is what keeps the ~90 % of points that a sparse scan leaves without a
   /// resolved pixel inside the problem, which is the main accuracy/robustness
   /// lever against point-to-point/point-to-plane ICP and GICP.
@@ -229,6 +234,41 @@ struct SolverConfig {
 };
 
 /// Diagnostics produced by Solver::align().
+/// How the points of one linearisation were turned into residuals, i.e. which
+/// model won the correspondence cascade (docs/REVIEW.md 28). Opt-in because it is
+/// bookkeeping in the inner loop: the counters are only incremented when
+/// `SolverConfig::count_correspondences` is set, and they never touch the math.
+struct CorrespondenceCounts {
+  int64_t surface = 0;         ///< COIN-BIEVR's own residual: a height-image pixel
+  int64_t plane_fallback = 0;  ///< voxel plane, no usable pixel: n^T (p - c)
+  int64_t knn_plane = 0;       ///< per-point k-NN plane
+  int64_t cylinder = 0;        ///< point-to-cylinder
+  int64_t line = 0;            ///< 1-D voxel: point-to-line (the unbiased
+                               ///< "point-to-point" of an unstructured voxel)
+  int64_t blob = 0;            ///< blob voxel: point-to-centroid (biased)
+  int64_t unmatched = 0;       ///< no correspondence at all: the point is dropped
+  /// Sum of |residual| over the three geometric branches, for a mean-residual
+  /// comparison between them (a biased anchor shows up as a large mean).
+  double abs_surface = 0.0;
+  double abs_plane_fallback = 0.0;
+  double abs_knn_plane = 0.0;
+  int64_t total() const {
+    return surface + plane_fallback + knn_plane + cylinder + line + blob + unmatched;
+  }
+  void add(const CorrespondenceCounts& o) {
+    surface += o.surface;
+    plane_fallback += o.plane_fallback;
+    knn_plane += o.knn_plane;
+    cylinder += o.cylinder;
+    line += o.line;
+    blob += o.blob;
+    unmatched += o.unmatched;
+    abs_surface += o.abs_surface;
+    abs_plane_fallback += o.abs_plane_fallback;
+    abs_knn_plane += o.abs_knn_plane;
+  }
+};
+
 struct SolverResult {
   bool converged = false;
   bool valid = false;  ///< converged AND enough correspondences
@@ -262,6 +302,9 @@ struct SolverResult {
   /// geometry.
   int num_weak = 0;
   Matrix6d H = Matrix6d::Zero();
+  /// Correspondence-type histogram of the last linearisation (all zeros unless
+  /// SolverConfig::count_correspondences was set).
+  CorrespondenceCounts counts;
 };
 
 class Solver {
@@ -337,6 +380,7 @@ class Solver {
     int relative_cylinder = 0;
     int intensity = 0;
     int unmatched = 0;
+    CorrespondenceCounts counts;
   };
 
   /// Accumulates the normal equations / cost at pose T. H and b may be nullptr.

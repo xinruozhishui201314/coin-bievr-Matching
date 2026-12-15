@@ -53,6 +53,9 @@ struct LevelReport {
   double correspondence_ratio = 0.0;
   int effective_points = 0;
   bool pose_stable = false;  ///< see SolverResult::pose_stable
+  /// Correspondence-type histogram of the level's last linearisation; all zeros
+  /// unless PipelineConfig::count_correspondences is set.
+  CorrespondenceCounts counts;
 };
 
 /// Speed/accuracy operating points. `kAccurate` is the default (every knob at its
@@ -75,6 +78,16 @@ struct PipelineConfig {
   void expandPreset();
   /// A config with `which` already expanded (ready for manual overrides).
   static PipelineConfig makePreset(PipelinePreset which);
+  /// The **pure COIN-BIEVR** operating point: `which` expanded and then every
+  /// model that is *not* part of COIN-BIEVR switched off - no cylinder
+  /// clustering (`use_cylinders`), no source cylinders and no per-point k-NN
+  /// plane (`use_point_planes`). What remains is exactly the paper's machinery:
+  /// the plane-aligned height image, the intensity image, the voxel-plane
+  /// fallback (`plane_fallback_weight`) and the optional unstructured fallback
+  /// (`line_weight`, still 0 by default - see docs/REVIEW.md 28.5 for why it is a
+  /// trade and not a free win). This is a first-class configuration, not a test
+  /// hack: the models it disables are documented additions to the paper.
+  static PipelineConfig makePureCoinBievr(PipelinePreset which);
 
   // ---------------------------------------------------------------- map geometry
   /// Voxel edge at the finest level [m]. COIN-BIEVR uses 0.5 m; the sweeps in
@@ -157,6 +170,10 @@ struct PipelineConfig {
   double blob_weight = 0.0;
   /// Weight of the in-plane axis of a 1-D voxel (see SolverConfig::line_perp_weight).
   double line_perp_weight = 0.0;
+  /// Diagnostic: fill LevelReport::counts / PipelineResult::counts with which
+  /// branch of the correspondence cascade each point took (docs/REVIEW.md 28).
+  /// Off by default; it is bookkeeping in the point loop and changes no result.
+  bool count_correspondences = false;
   // ------------------------------------------------------------------- cylinders
   /// Extract pole/trunk/pipe cylinders from the target cloud and register the
   /// source points against them (see bievr_cylinder.h and SolverConfig's
@@ -488,6 +505,11 @@ struct PipelineResult {
   int relative_cylinder_points = 0;  ///< source points that used the radius-ratio residual
   double source_cylinder_ms = 0.0;   ///< source extraction time
   int point_plane_points = 0;  ///< source points that took a k-NN plane (finest level)
+  /// Which model each of the finest level's points used in its last
+  /// linearisation (zeros unless PipelineConfig::count_correspondences). This is
+  /// the diagnostic that answers "how much of the cloud does each term actually
+  /// constrain" - see docs/REVIEW.md 28.
+  CorrespondenceCounts counts;
   int num_point_planes = 0;    ///< index points with an accepted plane
   double point_plane_ms = 0.0; ///< index build time (thinning + tree)
   int num_hypotheses = 0;    ///< hypotheses scored on the coarse level

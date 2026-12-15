@@ -92,6 +92,19 @@ reg.align(prior);                   // Eigen::Isometry3d
   and more accurate. Turning the cylinders off is therefore **not** a large
   speed-up - pick the switches per scene class, and attack sweep/refine for
   latency.
+* **Pure COIN-BIEVR as a first-class operating point (round 26)** -
+  `PipelineConfig::makePureCoinBievr(preset)` turns off every model this port adds
+  to the paper (cylinders, source cylinders, per-point k-NN planes), and
+  `PipelineConfig::count_correspondences` reports which branch of the cascade each
+  source point actually took (`PipelineResult::counts`). That diagnostic is how the
+  accuracy question got an answer instead of an opinion: COIN-BIEVR's own residual
+  (a height-image pixel) reaches only **3-11 % of a sparse source scan**, the
+  voxel-plane fallback carries ~40 %, the k-NN plane 5-30 %, and 30-52 % of the
+  cloud is left unmatched. Pure mode is 30-54 % faster but **15-60 % less accurate
+  on structured scenes** (96-case battery, median 1.91 -> 2.25 mm), so it is a
+  speed/accuracy operating point, not a ceiling. `docs/REVIEW.md` 28 has the
+  histograms, the planarity-gate and point-to-line experiments (both measured as
+  trades, not free wins) and the per-scene-class recommendations.
 * **Diagnostics for the back end**: correspondence ratio, mean robust cost,
   inlier ratio, fitness score, condition number, number of degenerate/weak
   directions, per-level reports, per-hypothesis costs.
