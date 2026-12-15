@@ -53,6 +53,9 @@ struct LevelReport {
   double correspondence_ratio = 0.0;
   int effective_points = 0;
   bool pose_stable = false;  ///< see SolverResult::pose_stable
+  /// Correspondence-type histogram of the level's last linearisation; all zeros
+  /// unless PipelineConfig::count_correspondences is set.
+  CorrespondenceCounts counts;
 };
 
 /// Speed/accuracy operating points. `kAccurate` is the default (every knob at its
@@ -75,6 +78,16 @@ struct PipelineConfig {
   void expandPreset();
   /// A config with `which` already expanded (ready for manual overrides).
   static PipelineConfig makePreset(PipelinePreset which);
+  /// The **pure COIN-BIEVR** operating point: `which` expanded and then every
+  /// model that is *not* part of COIN-BIEVR switched off - no cylinder
+  /// clustering (`use_cylinders`), no source cylinders and no per-point k-NN
+  /// plane (`use_point_planes`). What remains is exactly the paper's machinery:
+  /// the plane-aligned height image, the intensity image, the voxel-plane
+  /// fallback (`plane_fallback_weight`) and the optional unstructured fallback
+  /// (`line_weight`, still 0 by default - see docs/REVIEW.md 28.5 for why it is a
+  /// trade and not a free win). This is a first-class configuration, not a test
+  /// hack: the models it disables are documented additions to the paper.
+  static PipelineConfig makePureCoinBievr(PipelinePreset which);
 
   // ---------------------------------------------------------------- map geometry
   /// Voxel edge at the finest level [m]. COIN-BIEVR uses 0.5 m; the sweeps in
@@ -116,6 +129,13 @@ struct PipelineConfig {
   /// 30 k budget and no polish, radius 1 was the better choice - the two knobs
   /// interact, re-measure if you change one of them.
   int smooth_radius = 2;
+  /// Weight each return by min(0.5, 1/range) in the bump-image update
+  /// (VoxelMapConfig::weight_by_range). The upstream COIN-BIEVR configuration
+  /// ships this ON (`map.weighted: True` in its params.yaml); this library keeps it
+  /// OPT-IN because it was never part of a measured default here, and it changes
+  /// the map (i.e. it is map-affecting, not a per-frame knob): see
+  /// docs/REVIEW.md 29.6 for the measurement.
+  bool weight_by_range = false;
   /// Soft prior towards the guess the caller passes in. The residual is the
   /// SE(3) tangent of T_guess^-1 * T, so a translation weight of w adds
   /// 0.5 * w * |dt|^2 / n to the mean loss - i.e. the term competes with the
@@ -151,12 +171,33 @@ struct PipelineConfig {
   /// voxel (trunk/pole/scan ring) gives an exact point-to-line residual along the
   /// two axes perpendicular to it, a blob voxel gives a (biased) point-to-centroid
   /// one. 0 disables it.
-  double line_weight = 0.0;
+  ///
+  /// ON by default since round 27 (`docs/REVIEW.md` 29). The reference
+  /// implementation drops a point that resolves no pixel, which leaves 30-52 % of
+  /// a sparse scan out of the problem entirely; this term is the closest thing the
+  /// paper's own machinery offers for those points. It is guarded rather than
+  /// trusted: only where no planar patch exists, only on the finest level, only
+  /// for voxels with enough points, and only for residuals inside
+  /// `structure_gate_fraction` voxel edges (a line fitted to a voxel's own points
+  /// cannot explain a point a quarter edge away). Measured over the 96-case
+  /// battery: median 1.908 -> 1.757 mm, valid 86 -> 88, park/1 median -8 %,
+  /// park/5 worst case 13.33 -> 4.21 mm (-68 %), grove worst 3.50 -> 2.46 mm; the
+  /// corridor's along-axis error grows because that axis is degenerate (its cost
+  /// changes by ~10 % in the sixth digit between a correct and a 1.3 m pose), which
+  /// is a fusion problem, not a modelling one - see docs/REVIEW.md 29.5.
+  double line_weight = 0.5;
   /// Weight of the blob (point-to-centroid) part of the unstructured fallback.
   /// Biased by half a voxel, off by default; see SolverConfig::blob_weight.
   double blob_weight = 0.0;
   /// Weight of the in-plane axis of a 1-D voxel (see SolverConfig::line_perp_weight).
   double line_perp_weight = 0.0;
+  /// Reject an unstructured (point-to-line / point-to-centroid) residual larger
+  /// than this fraction of a voxel edge; see SolverConfig::structure_gate_fraction.
+  double structure_gate_fraction = 0.25;
+  /// Diagnostic: fill LevelReport::counts / PipelineResult::counts with which
+  /// branch of the correspondence cascade each point took (docs/REVIEW.md 28).
+  /// Off by default; it is bookkeeping in the point loop and changes no result.
+  bool count_correspondences = false;
   // ------------------------------------------------------------------- cylinders
   /// Extract pole/trunk/pipe cylinders from the target cloud and register the
   /// source points against them (see bievr_cylinder.h and SolverConfig's
@@ -165,6 +206,11 @@ struct PipelineConfig {
   /// residual (unbiased, surface-aligned) and a constraint in a direction
   /// (radial) that a strip's patch cannot express. Off on sparse/small clouds
   /// where no cylinder reaches the extraction gates.
+  /// Also a *frame-side* switch: a handle built with the models honours
+  /// `false` per frame (see Registration::setUseCylinders and docs/REVIEW.md 27).
+  /// Measured cost of leaving it on: 12-25 % of a frame on clouds with poles and
+  /// pipes, 0 % on clouds without; 5-25 % of the one-off build, because the
+  /// extraction scans the cloud even when it accepts nothing.
   bool use_cylinders = true;
   /// Weight of the point-to-cylinder term. 0.5 rather than 1.0 because the fitted
   /// radius is systematically ~5 % small (a one-sided arc plus *range* noise
@@ -483,6 +529,11 @@ struct PipelineResult {
   int relative_cylinder_points = 0;  ///< source points that used the radius-ratio residual
   double source_cylinder_ms = 0.0;   ///< source extraction time
   int point_plane_points = 0;  ///< source points that took a k-NN plane (finest level)
+  /// Which model each of the finest level's points used in its last
+  /// linearisation (zeros unless PipelineConfig::count_correspondences). This is
+  /// the diagnostic that answers "how much of the cloud does each term actually
+  /// constrain" - see docs/REVIEW.md 28.
+  CorrespondenceCounts counts;
   int num_point_planes = 0;    ///< index points with an accepted plane
   double point_plane_ms = 0.0; ///< index build time (thinning + tree)
   int num_hypotheses = 0;    ///< hypotheses scored on the coarse level
@@ -518,6 +569,10 @@ class PreparedMap {
   const PipelineConfig& config() const;
   /// Pyramid levels actually built (after the extent clamp).
   int numLevels() const;
+  /// Cylinder models the handle carries (0 when it was built with
+  /// `use_cylinders = false`, or when the cloud held none). A frame may still
+  /// switch them off for itself (Registration::setUseCylinders).
+  int numCylinders() const;
   /// One-off cost: map_build_ms, cylinders_ms, point_planes_ms, metrics_ms (the
   /// metric k-NN index). Everything else in PipelineTiming is per-frame.
   const PipelineTiming& buildTiming() const;

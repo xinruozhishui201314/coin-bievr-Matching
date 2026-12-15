@@ -51,6 +51,15 @@ PipelineConfig PipelineConfig::makePreset(PipelinePreset which) {
   return config;
 }
 
+PipelineConfig PipelineConfig::makePureCoinBievr(PipelinePreset which) {
+  PipelineConfig config = makePreset(which);
+  // The three additions to COIN-BIEVR, all off (docs/REVIEW.md 27 and 28).
+  config.use_cylinders = false;
+  config.use_source_cylinders = false;
+  config.use_point_planes = false;
+  return config;
+}
+
 
 namespace {
 
@@ -254,6 +263,7 @@ PreparedMap& PreparedMap::operator=(PreparedMap&&) noexcept = default;
 bool PreparedMap::empty() const { return impl_ == nullptr || impl_->levels.empty(); }
 const PipelineConfig& PreparedMap::config() const { return impl_->config; }
 int PreparedMap::numLevels() const { return impl_->num_levels; }
+int PreparedMap::numCylinders() const { return static_cast<int>(impl_->cylinders.size()); }
 const PipelineTiming& PreparedMap::buildTiming() const { return impl_->timing; }
 std::uint64_t PreparedMap::signature() const { return impl_->signature; }
 
@@ -277,6 +287,7 @@ std::uint64_t preparedMapSignature(const Matrix3X& target,
   hashValue(h, config.planarity_threshold);
   hashValue(h, config.min_inplane_ratio);
   hashValue(h, config.smooth_radius);
+  hashValue(h, config.weight_by_range);
   hashValue(h, config.target_thin_leaf);
   hashValue(h, config.loss_delta);
   hashValue(h, config.loss_delta_scale);
@@ -405,6 +416,7 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     map_config.planarity_threshold = config.planarity_threshold;
     map_config.min_inplane_ratio = config.min_inplane_ratio;
     map_config.smooth_radius = std::max(1, config.smooth_radius);
+    map_config.weight_by_range = config.weight_by_range;
     map_config.use_intensity = target_intensity_ok;
     // A prepared map is built once and only queried afterwards (see
     // PreparedMap), so the incremental bookkeeping (LRU order, pending points)
@@ -622,7 +634,15 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   }
   const std::vector<Cylinder>* source_cylinder_ptr =
       source_cylinders.empty() ? nullptr : &source_cylinders;
-  const std::vector<Cylinder>* cylinder_ptr = cylinders.empty() ? nullptr : &cylinders;
+  // `use_cylinders` is a *frame-side* switch as well as a map-side one: a handle
+  // may carry the models (the extraction is part of the map and of its
+  // signature), but this frame only hands them to its solvers when the config
+  // says so. Without this line a per-frame `use_cylinders = false` was silently
+  // ignored on any map that had been built with the models, which made the
+  // cylinder model impossible to A/B on one map - and impossible to switch off
+  // for a frame that does not want it (docs/REVIEW.md 27).
+  const std::vector<Cylinder>* cylinder_ptr =
+      (!config.use_cylinders || cylinders.empty()) ? nullptr : &cylinders;
   const PointPlaneIndex* point_plane_ptr = point_planes.empty() ? nullptr : &point_planes;
   int cylinder_matches = 0;
   {
@@ -671,6 +691,8 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     cfg.line_weight = config.line_weight;
     cfg.blob_weight = config.blob_weight;
     cfg.line_perp_weight = config.line_perp_weight;
+    cfg.structure_gate_fraction = config.structure_gate_fraction;
+    cfg.count_correspondences = config.count_correspondences;
     // The unstructured (point-to-line) fallback is only meaningful on the finest
     // map: a 1-2 m voxel in an open field is a sliver, not a line.
     cfg.structure_max_voxel = level.voxel * 1.01;
@@ -683,7 +705,11 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     const double pp_max_voxel = config.point_plane_max_voxel > 0.0
                                     ? config.point_plane_max_voxel
                                     : map_config.voxel_size * 1.01;
-    cfg.point_plane_weight = (level.voxel <= pp_max_voxel) ? config.point_plane_weight : 0.0;
+    // `use_point_planes` is a per-frame switch as well: the index is built with
+    // the map, but this frame only uses it when the config says so (same rule as
+    // `use_cylinders`, see docs/REVIEW.md 27).
+    cfg.point_plane_weight =
+        (config.use_point_planes && level.voxel <= pp_max_voxel) ? config.point_plane_weight : 0.0;
     cfg.point_plane_prefer = config.point_plane_prefer;
     // Validity is judged by the pipeline (see below), not by a single level.
     cfg.min_correspondence_ratio = 0.0;
@@ -780,6 +806,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.correspondence_ratio = polished.correspondence_ratio;
       report.effective_points = polished.effective_points;
       report.pose_stable = polished.pose_stable;
+      report.counts = polished.counts;
       out.reports[0] = report;
     } else {
       T = T_before;
@@ -854,6 +881,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.correspondence_ratio = out.last.correspondence_ratio;
       report.effective_points = out.last.effective_points;
       report.pose_stable = out.last.pose_stable;
+      report.counts = out.last.counts;
       out.reports[static_cast<size_t>(l)] = report;
     }
     // The tight polish works on the pyramid's pose and on `out` (last result and
@@ -957,8 +985,11 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
         // refine_ms and sweep_ms - on park/1 realtime that made the reported stages
         // add up to ~1.6x the frame. Move the pass instead of counting it twice:
         // refine_ms is now the direct solve only, sweep_ms is scoring + candidates.
+        // A candidate's own polish already subtracted itself from refine_ms inside
+        // refine(); subtracting it again here is what once drove refine_ms negative
+        // (round 27 exposed it: -54.5 ms on a park frame with two candidates).
         timing.sweep_ms += candidate_ms - polish_inside;
-        timing.refine_ms -= candidate_ms;
+        timing.refine_ms -= (candidate_ms - polish_inside);
         hypothesis_costs.push_back(candidate_costs[k]);
         ++used_hypotheses;
         ++timing.num_refinements;
@@ -984,7 +1015,9 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   const std::vector<LevelReport>& best_reports = best.reports;
   const double best_cost = best.last.final_cost;
   result.hypothesis_costs = hypothesis_costs;
-  result.num_cylinders = static_cast<int>(cylinders.size());
+  // The models *this frame used*; 0 when the frame ran without them, even if the
+  // handle carries them (see the note at `cylinder_ptr`).
+  result.num_cylinders = static_cast<int>(cylinder_ptr != nullptr ? cylinders.size() : 0u);
   result.cylinder_ms = cylinder_ms;
   result.num_source_cylinders = static_cast<int>(source_cylinders.size());
   result.cylinder_matches = cylinder_matches;
@@ -993,8 +1026,12 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   result.num_point_planes = point_planes.numPlanesValid();
   result.point_plane_ms = point_plane_ms;
   result.point_plane_points = best_solver_result.point_plane_points;
-  if (!cylinders.empty()) {
+  result.counts = best_solver_result.counts;
+  if (!best_reports.empty()) result.counts = best_reports.front().counts;
+  if (cylinder_ptr != nullptr) {
     // How many of the finest level's source points land on a cylinder surface.
+    // Gated on the models *this frame used*, not on what the handle carries: a
+    // frame that switched the term off must not report cylinder points.
     const FrameLevel& fine_level = frames[0];
     const Matrix3X moved =
         (best.pose.linear() * fine_level.source).colwise() + best.pose.translation();

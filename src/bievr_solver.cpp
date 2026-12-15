@@ -291,6 +291,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     int relative_cylinder = 0;
     int intensity = 0;
     int unmatched = 0;
+    CorrespondenceCounts counts;
     Matrix6d H = Matrix6d::Zero();
     Vector6d b = Vector6d::Zero();
   };
@@ -398,6 +399,8 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   int n_relative_cylinder = 0;
   int n_intensity = 0;
   int unmatched = 0;
+  CorrespondenceCounts lc;  // zeroed; only touched when counting is enabled
+  const bool counting = config_.count_correspondences;
   Matrix6d H_local = Matrix6d::Zero();
   Vector6d b_local = Vector6d::Zero();
   std::vector<Contribution>& contribs = contrib_buffers_[static_cast<size_t>(chunk_id)];
@@ -445,6 +448,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       }
       accumulatePlane(n_knn, r_knn, config_.point_plane_weight);
       ++n_point_plane;
+      if (counting) {
+        ++lc.knn_plane;
+        lc.abs_knn_plane += std::abs(r_knn);
+      }
       return true;
     };
     // Point-to-cylinder. The *relative* model is tried first: it needs a source
@@ -475,6 +482,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
       }
       ++effective;
       if (relative) ++n_relative_cylinder;
+      if (counting) ++lc.cylinder;
       record(delta_g, J, r_scaled);
       return true;
     };
@@ -574,6 +582,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
               J_plane *= scale;
             }
             ++effective;
+            if (counting) {
+              ++lc.plane_fallback;
+              lc.abs_plane_fallback += std::abs(r_plane);
+            }
             record(delta_g, J_plane, r_scaled);
             continue;
           }
@@ -604,6 +616,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
           const double edge = fine_map->voxelSize();
           const double spread = std::sqrt(std::max(0.0, cell->pca_eigenvalues(1)));
           const bool one_d = spread < config_.line_spread_ratio * edge;
+          // A residual this large cannot belong to the line/blob of *this* voxel
+          // (see SolverConfig::structure_gate_fraction).
+          const double structure_gate =
+              config_.structure_gate_fraction > 0.0 ? config_.structure_gate_fraction * edge : 0.0;
           const int axes = one_d ? (config_.line_perp_weight > 0.0 ? 2 : 1)
                                  : (config_.blob_weight > 0.0 ? 3 : 0);
           const double weight = one_d ? config_.line_weight : config_.blob_weight;
@@ -615,6 +631,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
               const double axis_scale = std::sqrt(std::max(0.0, axis_weight));
               const Vector3d axis = cell->pca_axes.col(k);
               const double r_axis = axis.dot(d);
+              if (structure_gate > 0.0 && std::abs(r_axis) > structure_gate) continue;
               const double r_scaled = axis_scale * r_axis;
               if (config_.max_correspondence_distance > 0.0 &&
                   std::abs(r_scaled) > config_.max_correspondence_distance) {
@@ -631,12 +648,20 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
             }
             if (used) {
               ++effective;
+              if (counting) {
+                if (one_d) {
+                  ++lc.line;
+                } else {
+                  ++lc.blob;
+                }
+              }
               continue;
             }
           }
         }
       }
       ++unmatched;
+      if (counting) ++lc.unmatched;
       continue;
     }
     const double inv_px = map->invPixelSize();
@@ -656,6 +681,10 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     }
 
     ++effective;
+    if (counting) {
+      ++lc.surface;
+      lc.abs_surface += std::abs(r);
+    }
     record(delta_g, J, r);
 
     // 4) photometric residual on the same correspondence
@@ -735,6 +764,7 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
   acc.relative_cylinder = n_relative_cylinder;
   acc.intensity = n_intensity;
   acc.unmatched = unmatched;
+  acc.counts = lc;
   acc.H = H_local;
   acc.b = b_local;
   };
@@ -828,6 +858,11 @@ double Solver::linearize(const Isometry3d& T, Matrix6d* H, Vector6d* b, Stats* s
     stats->relative_cylinder = n_relative_cylinder;
     stats->intensity = n_intensity;
     stats->unmatched = unmatched;
+    if (config_.count_correspondences) {
+      CorrespondenceCounts total;
+      for (const Accum& acc : accum) total.add(acc.counts);
+      stats->counts = total;
+    }
   }
   return cost * inv_n;
 }
@@ -1043,6 +1078,7 @@ bool Solver::align(Isometry3d& T) {
   result_.point_plane_points = stats.point_plane;
   result_.relative_cylinder_points = stats.relative_cylinder;
   result_.intensity_points = stats.intensity;
+  result_.counts = stats.counts;
   result_.correspondence_ratio =
       (n > 0) ? static_cast<double>(stats.effective) / static_cast<double>(n) : 0.0;
   analyzeDegeneracy(H);

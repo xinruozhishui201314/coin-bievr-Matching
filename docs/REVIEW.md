@@ -3230,3 +3230,508 @@ of the last evaluation - a change to the linearisation contract, not a cache twe
    machine with spare cores, 26.5b is already written and bit-identical, and it
    becomes a real win as soon as one solve no longer saturates the machine (more
    cores, or a cheaper per-point loop).
+
+## 27. Round 25: "turn the cylinders off and use only COIN-BIEVR" - a switch, and the measurement
+
+### 27.0 The question and the answer up front
+
+The request was a configuration path that disables cylinder clustering so that only
+the COIN-BIEVR machinery runs, plus an honest answer to whether that "greatly
+reduces the cost". The answer is **no, not greatly**: on clouds that contain poles and
+pipes it is worth **12-30 % of a frame** (rt, median -18 %) and **2-19 % of the
+one-off map build**, and 0 % on a cloud that has none. The expensive extra model in
+this pipeline is not the cylinders at all - it is the **k-NN plane** (27.2), and
+dropping *that* as well is where the real 30-50 % lives, at a much higher accuracy
+price on degenerate scenes. Both switches now exist and both are documented; the
+recommendation is in 27.5.
+
+### 27.1 What "only COIN-BIEVR" means here, and a real bug it exposed
+
+The pipeline carries three correspondence models on top of the COIN-BIEVR voxel
+images (height/intensity bumps + voxel plane fallback + intensity term):
+
+| model | index built with the map | per-point cost |
+|---|---|---|
+| target cylinders (absolute residual) | yes (`extractCylinders`) | one axial+radial probe |
+| source cylinders (radius-ratio residual) | no - per frame | one extraction per frame |
+| k-NN plane (per-point patch) | yes (`PointPlaneIndex`) | one k-NN query + plane fit |
+
+So "cylinders off" is `use_cylinders = false` (+ `use_source_cylinders = false`),
+and "pure COIN-BIEVR" is those two plus `use_point_planes = false`.
+
+**The switch was not honest, and that is the code change of this round.**
+
+1. `registerToMap()` built `cylinder_ptr` from the handle unconditionally. A map
+   prepared with the models handed them to every solver whatever the per-frame
+   config said, so `use_cylinders = false` on an existing handle was a **no-op**.
+   Measured before the fix: park/1 frame 132.6 ms off vs 135.7 ms on, identical
+   pose, `num_cylinders = 2` either way. `cylinder_ptr` is now
+   `(!config.use_cylinders || cylinders.empty()) ? nullptr : &cylinders`
+   (`src/bievr_pipeline.cpp`, ~632), and `result.num_cylinders` /
+   `cylinder_points` report what the *frame* used, not what the handle carries.
+2. The same bug in the plane model: `make_solver_config()` set
+   `point_plane_weight` from `point_plane_weight`/`pp_max_voxel` only, so
+   `use_point_planes = false` was a build-side switch as well (the index was not
+   built, but an index-carrying map ignored the flag). Now gated on
+   `config.use_point_planes` (~699).
+3. Added `PreparedMap::numCylinders()` (the diagnostics had no way to ask what the
+   handle holds) and the API setters `Registration::setUseCylinders`,
+   `setUseSourceCylinders`, `setUsePointPlanes` with the measured trade-off in
+   their doc comments.
+
+Semantics worth stating plainly, because they are two different switches under one
+flag: `use_cylinders` is *map-affecting* (it is hashed into the prepared-map
+signature), so setting it on a `Registration` rebuilds the prepared target - which is
+what makes the build-side saving real. `registerToMap()`'s per-frame
+`PipelineConfig` argument is authoritative for the frame regardless of what the
+handle carries, which is what lets one map serve both modes (and what the new test
+pins). Both are supported; they answer different questions.
+
+Nothing moved for the existing configurations: a 96-case fingerprint (6 scenes x
+4 seeds x 2 presets x 2 poses, `te`/`re`/valid/converged/pose/cost/effective
+points/iterations/ratio and all seven model diagnostics) is **bit-identical**
+before and after the change, and two new tests pin the behaviour:
+
+- `use_cylinders_is_a_per_frame_switch_on_a_cylinder_map`: a disabled frame on a
+  cylinder map must be *bit-identical* to a frame on a map built without the
+  models (same pyramid, so the only difference is the models), and must report
+  zero cylinder points / zero source cylinders / zero matches.
+- `point_plane_switch_is_per_frame_and_keeps_the_other_terms`: with the k-NN plane
+  off the voxel terms still carry the solve (5 cm from a 30 cm prior).
+
+56/56 tests pass.
+
+### 27.2 The cost of each model, one linearisation at a time
+
+A frame-to-frame comparison cannot answer "what does the model cost", because
+removing a term changes the trajectory and therefore the iteration count (27.3
+shows a case where "faster" mode does 33 % more iterations and takes 78 % longer).
+The controlled measurement is one linearisation: Balanced preset, `num_levels = 1`,
+`max_iterations = 1`, no polish, no search, no metrics, 20 k source cap, min of 9
+interleaved samples.
+
+| scene | full | no cylinders | delta | pure voxel | delta | effective points |
+|---|---|---|---|---|---|---|
+| park/1 | 26.51 ms | 18.31 ms | -31 % | 9.62 ms | -64 % | 6370 |
+| park/5 | 29.14 ms | 22.16 ms | -24 % | 14.18 ms | -51 % | 10984 |
+| grove/5 | 42.88 ms | 31.29 ms | -27 % | 20.59 ms | -52 % | 10120 |
+| industrial/5 | 23.76 ms | 18.43 ms | -22 % | 11.91 ms | -50 % | 7238 |
+| corridor/2 (no cylinders) | 19.89 ms | 19.59 ms | -2 % | 12.93 ms | -35 % | 12856 |
+
+Read it in two steps. full -> no-cyl removes the per-frame **source extraction**
+(round 23 profiling: 6 ms on park/1, 19 ms on park/5) plus the per-point probe
+(2-5 ms); the corridor row, which has no cylinder to find, is the control: -2 %,
+i.e. the model really is free when the geometry has none. no-cyl -> pure voxel
+removes the **k-NN plane**, and it is worth 8-14 ms per pass, 2-4x the cylinder
+probe. The k-NN plane is the single most expensive model in the pipeline - which is
+consistent with round 24's intra-loop shares (k-NN 21-22 %, cylinders 14-17 %).
+
+### 27.3 End to end, per scene (rt preset)
+
+`kRealtime`, 2 threads, min of 15 interleaved samples per mode over 3 seeds,
+`te` = median over the seeds, 0.3 m / 2 deg prior (a realistic frame-to-map start;
+a 5 m / 12 deg offset puts every scene in the wrong basin and measures nothing).
+
+| case | build full | build no-cyl | delta | frame full | frame no-cyl | delta | frame voxel | delta | te full | te no-cyl | te voxel |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| park/1 | 39.2 | 31.7 | -19 % | 87.2 | 66.0 | -24 % | 39.9 | -54 % | 6.59 | 7.83 | 4.23 |
+| park/5 | 123.6 | 120.9 | -2 % | 100.6 | 88.6 | -12 % | 71.8 | -29 % | 3.78 | 6.46 | 10.44 |
+| grove/1 | 55.5 | 45.9 | -17 % | 118.1 | 82.6 | -30 % | 57.2 | -52 % | 2.25 | 2.78 | 3.05 |
+| grove/5 | 169.3 | 153.8 | -9 % | 143.9 | 124.2 | -14 % | 83.7 | -42 % | 1.74 | 2.32 | 2.37 |
+| industrial/5 | 106.4 | 92.8 | -13 % | 75.3 | 60.5 | -20 % | 51.5 | -32 % | 2.66 | 2.66 | 1.62 |
+| building/2 | 107.4 | 100.4 | -6 % | 102.9 | 84.8 | -18 % | 62.7 | -39 % | 1.64 | 1.58 | 1.97 |
+| corridor/2 | 62.0 | 52.0 | -16 % | 59.2 | 60.2 | +2 % | 62.3 | +5 % | 243.76 | 243.76 | 355.91 |
+| degenerate/2 | 67.0 | 55.1 | -18 % | 84.7 | 73.4 | -13 % | 69.3 | -18 % | 354.51 | 336.30 | 398.45 |
+
+The `acc` preset (`kAccurate`, same protocol, frame times are 5-10x longer and the
+noise floor is +-10-15 %; iterations full/no-cyl/voxel in the last column):
+
+| case | build full/no-cyl/voxel | frame full / no-cyl / voxel | delta no-cyl | delta voxel | te full / no-cyl / voxel | iterations |
+|---|---|---|---|---|---|---|
+| park/1 | 50.1 / 44.5 / 42.0 | 568 / 338 / 156 | -41 % | -72 % | 3.95 / 4.31 / 3.75 | 40 / 21 / 14 |
+| park/5 | 212.1 / 187.6 / 166.8 | 535 / 954 / 543 | **+78 %** | +2 % | 4.17 / 4.63 / 4.57 | 33 / 44 / 38 |
+| grove/1 | 75.2 / 69.3 / 61.4 | 619 / 505 / 262 | -18 % | -58 % | 2.10 / 2.15 / 2.09 | 18 / 23 / 21 |
+| grove/5 | 290.2 / 255.1 / 236.2 | 1040 / 1000 / 456 | -4 % | -56 % | 0.73 / 0.51 / 1.48 | 26 / 15 / 13 |
+| industrial/5 | 223.6 / 222.1 / 202.0 | 347 / 330 / 264 | -5 % | -24 % | 0.99 / 0.95 / 0.49 | 40 / 40 / 19 |
+| building/2 | 122.6 / 112.7 / 107.0 | 959 / 794 / 669 | -17 % | -30 % | 0.98 / 1.04 / 1.16 | 46 / 38 / 45 |
+| corridor/2 | 112.4 / 107.8 / 100.4 | 492 / 481 / 234 | -2 % | -52 % | 460.4 / 460.4 / 144.5 | 51 / 51 / 35 |
+| degenerate/2 | 90.6 / 76.9 / 73.2 | 416 / 436 / 230 | +5 % | -45 % | 63.8 / 164.3 / 325.6 | 50 / 42 / 28 |
+
+The park/5 "+78 %" is the trajectory effect in its purest form: without the
+cylinders that frame needs 44 iterations instead of 33, and 44/33 = 1.33 already
+explains most of it. It is *not* a cost of the absent model - it is the model having
+changed the path. On the rt preset the iteration counts are close enough that the
+fixed savings dominate and the -12...-30 % range is stable.
+
+### 27.4 Accuracy is the price, and it is scene-dependent
+
+Cylinders were introduced for a reason (section 8): a pole is a narrow strip whose
+plane patch is offset from the true surface by roughly the radius, so the cylinder
+residual removes a bias the voxel/plane terms cannot. The measurement agrees:
+
+- **pole/trunk scenes** - park/5 3.78 -> 6.46 mm (rt), park/1 6.59 -> 7.83 mm,
+  grove/5 1.74 -> 2.32 mm; on `acc` grove/5 *improves* to 0.51 mm (a different
+  minimum, not a better model).
+- **structures with few cylinders** - industrial, building: unchanged or -0.1 mm.
+- **degenerate scenes** - corridor is 243.76 mm with and without (the k-NN plane is
+  what carries it: pure voxel goes 355.91 rt / 144.47 acc, i.e. the switch flips the
+  basin); field 354 -> 336 (rt) but 63.8 -> 164.3 (acc) with rotations 1.36 vs
+  1.55 deg and 1/3 valid either way - these scenes are the reason the validity gate
+  is strict, not evidence about the model.
+- **pure voxel** is genuinely surprising on planar-rich scenes: park/1 4.23 mm and
+  industrial 1.62 mm are *better* than full, because the k-NN plane's own
+  offset/noise cancels worse than the voxel integration does. It is only the
+  non-planar/degenerate scenes where it breaks.
+
+None of these differences change the ranking of the scenes; they change the
+millimetres, and on a pole field a centimetre is the difference between "locked" and
+"drifting".
+
+### 27.5 Verdict and recommendation
+
+1. **"Only COIN-BIEVR" is not a large saving on this pipeline.** Turning the
+   cylinders off is worth 12-30 % of a frame (rt median 18 %) and 2-19 % of the
+   build; the build saving only exists because the extraction scans the cloud, not
+   because of anything it accepts (grove/5: 39 cylinders found, build -9 %).
+2. **The k-NN plane is the expensive model**, 2-4x the cylinder probe per
+   linearisation, and it is also what keeps the degenerate scenes alive. Dropping
+   *it* (pure voxel) gives the -30...-54 % (rt) / -24...-72 % (acc) that the request
+   was hoping for, at the cost of corridor and the degenerate field flipping basins.
+3. So the two switches are independent and should be chosen by scene class, not
+   globally: keep the k-NN plane wherever the geometry is not planar (corridors,
+   facades with few correspondences), and consider the pure-voxel mode for
+   planar-rich industrial/indoor scenes where it measured *faster and more
+   accurate*. If latency is the actual goal, the levers with head-room remain the
+   sweep/refine budget and the pose-consistent k-NN cache (26.6), not the cylinder
+   model - the model is 14-17 % of the loop and it is buying real accuracy on the
+   scenes that need it.
+
+## 28. Round 26: pure COIN-BIEVR - a first-class switch, and where the accuracy actually goes
+
+### 28.0 The question and the answer
+
+The request: a configuration that turns the **k-NN plane** off as well, leaving only
+COIN-BIEVR, plus a root-cause analysis of why that configuration degrades, given
+that COIN-BIEVR's own logic already extracts planes and falls back to a weaker
+residual where no plane exists - i.e. the premise that COIN-BIEVR should be the
+accuracy ceiling.
+
+The switch exists (`use_point_planes`, per-frame since round 25) and now has a
+first-class entry point, `PipelineConfig::makePureCoinBievr(preset)`, which turns
+off all three models this port adds to the paper. The answer to "is COIN-BIEVR the
+ceiling": **its residual model is, but the ceiling is not reachable through this
+port's defaults**, for three measurable reasons (28.4):
+
+1. **Coverage.** COIN-BIEVR's residual is defined only where a source point lands
+   on a *planar* voxel *and* on a valid pixel of its height image. On a sparse
+   source scan that is 3-11 % of the points. The rest live on fallbacks, and the
+   k-NN plane is the fallback that covers 10-30 % of the cloud with a residual
+   fitted to the actual target neighbourhood.
+2. **The planarity gate is this port's addition**, not the paper's: the reference
+   builds a height image for any voxel with enough points. Ours drops every
+   non-planar voxel from *both* the surface path and the plane fallback.
+3. **The paper's "no plane -> point-to-point" fallback exists here but is off by
+   default** (`line_weight` / `blob_weight`), because the unbiased form of it
+   (point-to-line) is a bias/variance trade that the 96-case battery shows is not a
+   free win (28.5).
+
+Consequence, measured over the full battery: pure mode is **15-60 % worse on the
+well-conditioned scenes** (median 1.91 -> 2.25 mm) and **30-54 % faster**
+(round 25, 27.3). It is a speed/accuracy operating point, not a ceiling.
+
+### 28.1 The configuration
+
+```cpp
+bievr::PipelineConfig cfg = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+```
+= the preset expanded, then `use_cylinders = use_source_cylinders = use_point_planes = false`.
+What remains is exactly the paper's machinery: the plane-aligned bump image +
+intensity image, the voxel-plane fallback (`plane_fallback_weight = 0.5`, on by
+default, this port's addition but a voxel-only model), and the unstructured
+fallback (`line_weight`, still 0 by default, see 28.5). `Registration::setUsePointPlanes(false)`
+is the same switch through the public API; `PipelineConfig::count_correspondences`
+turns on the diagnostic used below.
+
+### 28.2 The cascade as implemented (what "COIN-BIEVR's fallback" maps to)
+
+Per source point, per linearisation, in priority order (`src/bievr_solver.cpp`):
+
+| # | branch | gate | residual |
+|---|---|---|---|
+| 0 | point-to-cylinder | `use_cylinders && cylinder_first`, `|rho - r| <= cylinder_gate` | radial surface distance |
+| 1 | **height image** (the paper's) | finest map of the cascade that has a *planar* voxel **and** a valid pixel under the point **and** `|z - I| <= max_correspondence_distance` | `z - I(u,v)` with gradient correction |
+| 2 | k-NN plane (`point_plane_prefer`) | index built, plane accepted | `n^T (p - c)`, k = 12 neighbourhood |
+| 3 | voxel-plane fallback | `fine voxel->planar` | `n^T (p - c_voxel)` |
+| 4 | k-NN plane (second choice) | as 2 | as 2 |
+| 5 | unstructured: 1-D voxel -> point-to-**line**; blob -> point-to-**centroid** | `line_weight` / `blob_weight` > 0, finest level only (`structure_max_voxel`), PCA spread test | line: `e0^T (p - c)`; blob: `c - p` along the principal axes |
+| - | unmatched | otherwise | the point is dropped (and costs the loss saturation) |
+
+So the paper's "plane or point-to-point" is branch 1 or 5 here, and 5 is **off by
+default**. Branch 3 is this port's insurance for the ~40 % of a sparse scan that
+resolves no pixel, and branch 2/4 is the model under test in this round.
+
+### 28.3 The instrument
+
+`PipelineConfig::count_correspondences` (default off) makes the solver count which
+branch each point took, plus the summed |residual| per geometric branch, and reports
+it as `CorrespondenceCounts` in `LevelReport::counts` and `PipelineResult::counts`
+(surface / plane_fallback / knn_plane / cylinder / line / blob / unmatched). It is
+pure bookkeeping in the point loop (a handful of increments behind one branch), and
+it changes no pose, cost or existing diagnostic - a test asserts bit-identical
+results with the flag on and off, and that the counters add up
+(`total() == total_points`, effective branches `== effective_points`).
+
+### 28.4 Where the accuracy goes - three mechanisms, measured
+
+**(a) Coverage.** Histogram of the finest level's last linearisation, rt preset,
+6000 source points, seed 1 (`corridor/2` unless noted):
+
+| config | height image | plane fallback | k-NN plane | cylinder | line | unmatched |
+|---|---|---|---|---|---|---|
+| full | 496 (8.3 %) | 2381 (39.7 %) | 1342 (22.4 %) | 0 | 0 | 1781 (29.7 %) |
+| pure | 519 (8.7 %) | 2357 (39.3 %) | 0 | 0 | 0 | **3124 (52.1 %)** |
+| full, park/1 | 188 (3.1 %) | 1180 (19.7 %) | 576 (9.6 %) | 28 | 0 | 4028 (67.1 %) |
+| full, grove/5 | 601 (10.0 %) | 2542 (42.4 %) | 485 (8.1 %) | 0 | 0 | 2372 (39.5 %) |
+| full, industrial/5 | 653 (10.9 %) | 2583 (43.0 %) | 351 (5.9 %) | 0 | 0 | 2413 (40.2 %) |
+| full, building/2 | 683 (11.4 %) | 2799 (46.7 %) | 646 (10.8 %) | 0 | 0 | 1872 (31.2 %) |
+
+The paper's own residual reaches 3-11 % of a sparse scan: a 5 cm pixel grid is a
+*dense* image, and a source scan hands it points that mostly miss. That is the
+quantitative answer to "COIN-BIEVR should be the ceiling" - on the *dense,
+incremental, scan-to-map* case it is; on a sparse single scan the paper's residual
+never touches most of the cloud, and the fallbacks decide.
+
+**(b) The planarity gate is a defensive deviation.** `use_planarity_check` (default
+on) drops non-2-D voxels from the surface path *and* the plane fallback. With it off
+(pure mode, rt, 3 seeds, median mm):
+
+| case | pure (gate on) | pure (gate off) | matched points gate on -> off |
+|---|---|---|---|
+| corridor/2 | 355.91 | **195.19** | 2876 -> 3051 |
+| park/5 | 10.44 | **4.51** | 2893 -> 3361 |
+| grove/5 | 2.37 | **2.06** | 3141 -> 4039 |
+| park/1 | 4.23 | 4.27 | 1385 -> 1779 |
+| industrial/5 | 1.62 | 1.59 | 3237 -> 3834 |
+| building/2 | 1.97 | 1.93 | 3487 -> 3885 |
+
+It hands back 5-30 % more points and is worth 45 % on the corridor in pure mode -
+but in *full* mode the same switch costs grove/5 1.74 -> 4.70 mm, i.e. the extra
+points can also be meaningless normals (that is exactly what a collinear ring voxel
+gives). It stays on by default; it is now documented as a trade with numbers instead
+of a defensive detail.
+
+**(c) The paper's point-to-point fallback, and why it is not a free win.** With
+`line_weight = 0.5` (the unbiased point-to-line form; `blob_weight` is the biased
+centroid form and was not used):
+
+| case | full | full+line | pure | pure+line |
+|---|---|---|---|---|
+| corridor/2 | 243.76 | **173.59** | 355.91 | **181.07** |
+| degenerate/2 | 354.51 | **150.23** | 398.45 | **189.01** |
+| park/5 | 3.78 | **2.68** | 10.44 | **2.33** |
+| park/1 | 6.59 | **5.77** | **4.23** | 6.23 |
+| grove/5 | 1.74 | **1.45** | **2.37** | 2.57 |
+| building/2 | 1.64 | 1.66 | **1.67** | **1.67** |
+| industrial/5 | 2.66 | **1.78** | 1.62 | **1.05** |
+
+On this 7-case matrix it looks like a clear win - it is the piece pure mode is
+missing, and in pure mode it recovers the two degenerate scenes by 45-55 %. The
+96-case battery disagrees with the "make it the default" conclusion:
+
+| 96 cases (6 scenes x 4 seeds x 2 presets x 2 priors) | median te | mean te | valid | cases worse | cases better |
+|---|---|---|---|---|---|
+| `line_weight = 0` (default) | 1.908 mm | 34.37 mm | 86/96 | - | - |
+| `line_weight = 0.5` | **1.728 mm** | 53.23 mm | 85/96 | **49** | 44 |
+
+The median improves and the *tails* invert: park/5's worst case 13.33 -> 4.34 mm,
+but corridor/acc flips basins catastrophically (7.68 -> 1432.60 mm: a 1-D voxel's
+line axis is a direction the corridor cannot observe, so constraining it is worse
+than dropping the point). A fallback that is right on 7 hand-picked cases and wrong
+on half of a 96-case battery is a scene-class decision, not a default.
+
+### 28.5 Pure mode against the full pipeline, 96 cases
+
+| group | median te full | median te pure | delta |
+|---|---|---|---|
+| building/2 | 0.984 | 1.311 | +33 % |
+| grove/5 | 0.875 | 1.376 | +57 % |
+| park/5 | 2.157 | 3.492 | +62 % |
+| park/1 | 3.578 | 3.569 | 0 % |
+| industrial/5 | 1.179 | 1.188 | +1 % |
+| corridor/2 | 116.105 | 158.489 | +37 % |
+
+(means are dominated by basin flips in both directions: 34.37 -> 33.37 mm; valid
+86 -> 88; 32 cases better, 59 worse, 5 unchanged). With round 25's timings (-30 to
+-54 % of a frame) this is the honest trade: **about a third less time for about a
+third to a half more error**, plus a larger chance of a basin flip on a corridor.
+
+### 28.6 Recommended configurations
+
+| scene class | configuration | why |
+|---|---|---|
+| general / production | default preset | the k-NN plane buys 33-62 % accuracy on structured scenes for 10-20 % of a frame |
+| planar-rich indoor / industrial, latency-bound | `makePureCoinBievr` | measured equal or better accuracy there (industrial 1.179 vs 1.188 mm) and 30-54 % faster |
+| pure, degenerate or vegetated scenes | `makePureCoinBievr` **+ `line_weight = 0.5`** | recovers corridor 356 -> 181 mm and the degenerate field 398 -> 189 mm; do **not** enable it globally (28.4c) |
+| COIN-BIEVR as published | `makePureCoinBievr` + `use_planarity_check = false` | closest to the reference (no 2-D gate); worth 45 % on a corridor, harmful on grove |
+
+### 28.7 What to attack next
+
+Coverage, not models. 30-52 % of a sparse scan is still unmatched, and the branch
+that would fix that is the pose-consistent k-NN query (26.6/1) plus a pixel-free
+surface residual: the plane fallback already has the geometry (`n, c`), it is only
+the *anchor* (voxel centroid) that is biased. Fitting a small plane *at the query
+point* from the voxel's own points (a bilinear/barycentric patch regression instead
+of the nearest-centroid plane) is the same data with a better anchor, and would
+strengthen the pure mode exactly where it is weakest today.
+
+## 29. Round 27: the unstructured fallback is ON by default - and a line-by-line comparison with upstream
+
+### 29.0 What changed
+
+1. **`line_weight = 0.5` and `structure_gate_fraction = 0.25` are the defaults.** The
+   point-to-line (unstructured) fallback - the closest thing this pipeline has to the
+   reference's "no plane -> weaker residual" step - is no longer opt-in, by explicit
+   request. It is *guarded* rather than trusted (29.3).
+2. **`structure_gate_fraction`** (new, solver + pipeline): reject an unstructured
+   residual larger than that fraction of a voxel edge. A line fitted to one voxel's
+   points cannot explain a point a quarter edge away; without the gate the same
+   weight measured 49/96 battery cases worse and one corridor case flipped by 1.4 m.
+3. **Fixed a stage-timing accounting bug** the new default exposed: `refine_ms`
+   could go *negative* (-54.5 ms measured) because a candidate refinement's own
+   polish had already been subtracted from `refine_ms` and the candidate's full
+   duration was subtracted again. Now only the non-polish part is moved.
+4. **`weight_by_range`** exposed in `PipelineConfig` (upstream ships `weighted: True`).
+   Through `align()` it is inert: the pipeline has no per-point range channel, and
+   the 96-case battery is identical to the last digit with it on. Only a caller that
+   integrates a `VoxelMap` directly can supply ranges.
+5. Tests: the known-answer catalogue was **regenerated** (the default changed the
+   trajectories by design), three tests were re-derived to the new measurements, and
+   the rest of the suite is unchanged. 61/61 pass.
+
+### 29.1 What the reference code actually does (source-verified)
+
+`ethz-asl/COIN-BIEVR` @ `c26f92d` (2026-11-23), `src/ls_optimizer.cpp`, per point:
+
+```cpp
+size_t hash = map_.hashIndex(p_W);
+const Voxel* voxel = map_.getVoxel(hash);
+if (!voxel) {                              // 7-neighbour fallback, then...
+  if (!map_.nearestVoxel(p_W, hash)) continue;   // ...the point is DROPPED
+  voxel = map_.getVoxel(hash);
+  if (!voxel) continue;
+}
+...
+if (!sampleValueAndGradient(voxel->bump_smoothed_, voxel->bump_weights_, x, y, I, dIdx, dIdy))
+  continue;                                // no valid pixel -> DROPPED
+const double r = p_o.z() - I;              // the one and only geometric residual
+```
+
+and `src/coin_bievr_map.cpp::updateNormal`:
+
+```cpp
+if (voxel.num_points_ < kNMinValid) return false;   // kNMinValid = 4, no planarity test
+Eigen::Vector3d normal = solver.eigenvectors().col(0);
+voxel.observed_ = true;
+```
+
+So: **the reference has no plane fallback and no point-to-point fallback** - a point
+that resolves no pixel contributes nothing, and `numEffectivePoints` counts pixel
+hits only. The "no plane -> weaker residual" step the request describes is not in the
+upstream code; it is one of this port's additions (`plane_fallback_weight`,
+`line_weight`, the k-NN plane), and it is what this round turned on by default.
+
+### 29.2 Difference by difference, and whether it can move accuracy
+
+| # | aspect | upstream (`c26f92d`, `config/params.yaml`) | this library | accuracy impact |
+|---|---|---|---|---|
+| 1 | unmatched point | **dropped** | plane fallback 0.5 + k-NN plane 0.5 + point-to-line 0.5 (all default) | the largest difference: 30-52 % of a sparse scan is unmatched here *with* the fallbacks, 60-77 % without them (28.4). On well-conditioned scenes it is worth 1-3x |
+| 2 | planarity | none (`num_points >= 4`) | 2-D PCA test (`planarity_threshold`, `min_inplane_ratio`) | gate off: corridor pure 356 -> 195 mm; gate on: grove full 4.70 vs 1.74 mm. Trade, kept on |
+| 3 | image Jacobian | finite difference of two separately interpolated values | analytic derivative of the *masked normalised* interpolant | consistent Gauss-Newton step at patch borders; verified against finite differences |
+| 4 | intensity validity | samples `intensity_smoothed_` with `bump_weights_` | separate `intensity_weights` | upstream can sample an unobserved intensity as 0 and emit a large spurious `r` |
+| 5 | robust loss | Huber, linear tails | Geman-McClure (saturating) default | bounds the influence of a gross outlier, which is what makes the fallbacks safe to enable |
+| 6 | basin | IMU prior | 4-level pyramid + yaw sweep | same accuracy at the minimum; ours converges from 1-3 m without an IMU |
+| 7 | point selection | informed sampling, 0.1 m downsample, `n_intensity_voxels: 100` | deterministic grid thinning + full pyramid | upstream feeds the map a *selected* subset, which is why its pixel hit rate is higher than a raw sparse scan's |
+| 8 | intensity gating | top-100 textured voxels, incidence angle, range | per-level `intensity_max_level`, range | ours is less selective; measured neutral on these scenes |
+| 9 | map update | `weighted: True` (per-return range) | `weight_by_range` opt-in, inert through `align()` | identical numbers when enabled (no range channel) |
+| 10 | smoothing | `smooth: True`, radius from the kernel | radius 2 default (measured best, see the knob's doc) | radius 2 vs 1: park 5-scan 4.33 -> 1.91 mm |
+| 11 | LM details | `lambda = 1e-9 * max(H)`, eps 1e-4 / 1e-5 | `1e-6 * max(H)`, machine-tight eps + plateau rule, step rejection x4 | convergence criterion only; the pose is the same minimum |
+
+Only rows 1, 2, 3, 4 and 10 can move the *solution*; 6 and 11 change which minimum
+you reach and how fast; 7 and 8 change what data the map sees.
+
+### 29.3 Why this gate value: the measurement
+
+`line_weight` sweep on the 96-case battery (6 scenes x 4 seeds x 2 presets x 2
+priors, 2 threads), `te` in mm:
+
+| configuration | median | mean | valid | vs previous default |
+|---|---|---|---|---|
+| `line_weight = 0` (previous default) | 1.908 | 34.37 | 86/96 | - |
+| 0.5, gate off | 1.728 | 53.23 | 85/96 | 44 better / 49 worse |
+| 0.5, gate = 0.5 edge | 1.916 | 45.41 | 88/96 | 44 better / 45 worse |
+| **0.5, gate = 0.25 edge (new default)** | **1.757** | 49.20 | **88/96** | 45 better / 47 worse |
+
+Per scene (median / worst, mm):
+
+| scene | previous default | new default | worst case |
+|---|---|---|---|
+| building/2 | 0.984 / 2.14 | 1.013 / 1.97 | -8 % |
+| grove/5 | 0.875 / 3.50 | 0.895 / 2.46 | -30 % |
+| industrial/5 | 1.179 / 3.01 | 1.171 / 3.30 | neutral |
+| park/1 | 3.578 / 7.26 | 3.308 / 6.97 | -8 % / -4 % |
+| park/5 | 2.157 / 13.33 | 2.135 / **4.21** | **-68 %** |
+| corridor/2 | 116.1 / 616 | 188.2 / 1279 | degenerate, see 29.4 |
+
+The term is therefore enabled with a guard that costs nothing on structured scenes
+(-8 % to +3 %) and removes the heavy tail on the vegetated/pole scenes (-30 %,
+-68 %), at the price of the corridor's along-axis axis.
+
+### 29.4 The corridor "regression" is a degenerate direction, not the fallback
+
+Four worst corridor/acc cases, `acc` preset, `lw0` vs `lw0.5`, with the search and
+polish switched off independently:
+
+| case | lw 0 | lw 0.5 | lw 0.5, no search | lw 0.5, no polish | mean cost lw0 / lw0.5 | cost_ratio |
+|---|---|---|---|---|---|---|
+| s0 p0 | 25.06 | 811.13 | 811.13 | 44.12 | 3.6e-5 / 3.5e-5 | 0.999 / 0.999 |
+| s0 p1 | 5.48 | 375.31 | 495.74 | 375.31 | 3.3e-5 / 3.3e-5 | 0.996 / 1.000 |
+| s3 p1 | 7.68 | 1357.05 | 1357.05 | 1357.05 | 3.3e-5 / 3.0e-5 | 0.999 / 1.000 |
+
+The differences appear with the sweep and the polish both off, and the objective
+differs by ~10 % in the fifth significant digit between a 7 mm and a 1.36 m pose:
+the corridor's along-axis direction is a flat valley, not a well-posed minimum
+(the same conclusion section 6 reached for the un-augmented configuration). A term
+that adds ~1000 correspondences selects a different point in that valley. That axis
+needs an odometry prior or fusion - no residual model can fix it.
+
+### 29.5 How to get the most out of COIN-BIEVR (measured recipe)
+
+1. **Feed it dense patches.** The reference's residual is a *pixel* lookup: its hit
+   rate is 3-11 % on a single sparse scan and 25-37 % on a 5-scan submap at 0.25 m /
+   2.5 cm. Use submaps, 0.25 m voxels, 2.5 cm pixels, `smooth_radius = 2`.
+2. **Keep the three fallbacks on** (the new default). They are what covers the
+   30-52 % of a sparse scan that upstream silently drops; on sparse or vegetated
+   scenes they are worth 1.5-3x, and they cost ~10-20 % of a frame.
+3. **Use the pyramid + yaw sweep** when there is no IMU prior (that is upstream's
+   job for the IMU it has): the basin is 1-3 m against ~0.5 m for a single level.
+4. **Keep the photometric term on** for floor-dominated or unstructured scenes; gate
+   it by range and level as upstream does by textured-voxel count and incidence.
+5. **Match the robust threshold to the sensor** (`huber_delta` ~ 4-5 sigma of the
+   range noise; 0.1 m at 2 cm noise) and keep the polish threshold tight (1 cm).
+6. **Read `num_weak`, `cost_ratio`, `counts`**: a flat valley looks converged and
+   cheap. Fuse with odometry on a weak axis instead of trusting a centimetre.
+7. **Do not enable** `line_perp_weight` (tangential, forbids sliding: 3.6-4.8 m on
+   an open field, section 9) or `blob_weight` (biased by half a voxel).
+8. `weight_by_range` is inert through `align()`; it only matters if you integrate a
+   `VoxelMap` yourself with the sensor's per-return ranges.
+
+### 29.6 What is still different from upstream, and not measured here
+
+* **Informed sampling** (`preprocess.informed_sampling`, `n_intensity_voxels`) is
+  not implemented: this library selects source points deterministically. That is a
+  *coverage* mechanism, i.e. the one thing that matters most - the honest way to
+  close the gap to upstream on dense sensors.
+* **No execution-level comparison with upstream**: it needs Ceres/TBB/OpenCV/glog,
+  which this environment cannot install. What is verified is the residual model, the
+  Jacobian and the estimator's unbiasedness (section 4), and now the correspondence
+  *coverage* claim, which is a property of the source line quoted in 29.1.

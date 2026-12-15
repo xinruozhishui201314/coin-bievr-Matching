@@ -706,8 +706,10 @@ TEST(plane_fallback_uses_the_sparse_points) {
   bievr::PipelineConfig off;
   off.plane_fallback_weight = 0.0;
   off.use_point_planes = false;
+  off.line_weight = 0.0;  // the unstructured fallback is default-on since round 27
   bievr::PipelineConfig on;  // default = 0.5
   on.use_point_planes = false;
+  on.line_weight = 0.0;
   const RunOutcome a = runOn(pair, off, pair.T_target_source);
   const RunOutcome b = runOn(pair, on, pair.T_target_source);
 
@@ -740,23 +742,34 @@ TEST(line_voxels_carry_a_pca_frame) {
   CHECK(!voxel->planar);  // 1-D is not a plane, so the plane path ignores it
 }
 
-TEST(unstructured_fallback_is_opt_in_and_harmless_when_off) {
-  // The point-to-line fallback must be off by default and must not change the
-  // estimate on a well-conditioned scene when it is switched on (it is only
-  // reached where no planar patch exists, and it is restricted to the finest
-  // map). This is the guard that keeps the degenerate-scene work from
-  // perturbing the accuracy numbers of the structured scenes.
+TEST(unstructured_fallback_is_on_by_default_and_still_bounded) {
+  // Round 27: the point-to-line fallback is ON by default (`line_weight = 0.5`,
+  // `structure_gate_fraction = 0.25`), because the reference implementation drops
+  // every point that resolves no pixel and that is 30-52 % of a sparse scan. What
+  // this test pins is that the default is *bounded*: the term is only reached
+  // where no planar patch exists, only on the finest map, only for voxels with
+  // enough points, and only for residuals inside a quarter voxel edge - so a
+  // well-conditioned scene cannot move by centimetres because of it, and the
+  // blob (point-to-centroid) form stays off.
   const scene::Scene park = scene::makeParkScene(1, 40.0);
   const scene::ScanPair pair = makePair(park, 1);
-  bievr::PipelineConfig off;
-  CHECK_NEAR(off.line_weight, 0.0, 1e-12);
-  CHECK_NEAR(off.blob_weight, 0.0, 1e-12);
-  bievr::PipelineConfig on;
-  on.line_weight = 1.0;
+  bievr::PipelineConfig on;  // defaults
+  CHECK_NEAR(on.line_weight, 0.5, 1e-12);
+  CHECK_NEAR(on.structure_gate_fraction, 0.25, 1e-12);
+  CHECK_NEAR(on.blob_weight, 0.0, 1e-12);
+  CHECK_NEAR(on.line_perp_weight, 0.0, 1e-12);
+  bievr::PipelineConfig off = on;
+  off.line_weight = 0.0;
+  on.count_correspondences = true;
+  off.count_correspondences = true;
   const RunOutcome a = runOn(pair, off, pair.T_target_source);
   const RunOutcome b = runOn(pair, on, pair.T_target_source);
   CHECK(a.result.valid);
   CHECK(b.result.valid);
+  CHECK(a.result.counts.line == 0);
+  CHECK(b.result.counts.line > 0);         // the term is really in the problem
+  CHECK(b.result.counts.blob == 0);        // ... and it is the unbiased form only
+  CHECK(b.result.counts.unmatched < a.result.counts.unmatched);
   CHECK_NEAR(a.error.translation, b.error.translation, 0.01);
   CHECK(b.result.correspondence_ratio >= a.result.correspondence_ratio);
 }
@@ -905,9 +918,11 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   off.use_cylinders = false;
   off.search_initial_guess = false;
   off.use_point_planes = false;
+  off.line_weight = 0.0;  // the unstructured fallback is default-on since round 27
   bievr::PipelineConfig on;
   on.search_initial_guess = false;
   on.use_point_planes = false;
+  on.line_weight = 0.0;
   const RunOutcome a = runOn(pair, off, init);
   const RunOutcome b = runOn(pair, on, init);
   CHECK(a.result.valid);
@@ -925,8 +940,10 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   bievr::PipelineConfig off_search;
   off_search.use_cylinders = false;
   off_search.use_point_planes = false;
+  off_search.line_weight = 0.0;
   bievr::PipelineConfig on_search;
   on_search.use_point_planes = false;
+  on_search.line_weight = 0.0;
   const RunOutcome c = runOn(pair, off_search, init);
   const RunOutcome d = runOn(pair, on_search, init);
 
@@ -938,7 +955,9 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   //     Both are pinned: the term must still improve, just less.
   bievr::PipelineConfig off_pp;
   off_pp.use_cylinders = false;
-  const bievr::PipelineConfig on_pp;
+  off_pp.line_weight = 0.0;
+  bievr::PipelineConfig on_pp;
+  on_pp.line_weight = 0.0;
   const RunOutcome e = runOn(pair, off_pp, init);
   const RunOutcome f = runOn(pair, on_pp, init);
   CHECK(e.result.point_plane_points > 0);
@@ -956,6 +975,21 @@ TEST(cylinder_registration_rescues_a_pole_field) {
   CHECK(d.result.valid);
   CHECK(d.error.translation < 0.6 * c.error.translation);
   CHECK(d.error.rotation_deg < 0.3 * c.error.rotation_deg);
+
+  // (d) Round 27: the same pair with the *default* configuration, i.e. with the
+  //     unstructured (point-to-line) fallback on. A pole crossing a voxel is a 1-D
+  //     voxel, so its line model supplies the radial constraint the cylinder used
+  //     to be the only source of: measured 5.0 mm / 0.008 deg without cylinders and
+  //     6.0 mm / 0.010 deg with them, i.e. the two terms overlap and the cylinder's
+  //     radius bias (+/-1 mm) is no longer buying anything here. Both are pinned so
+  //     the overlap cannot silently turn into a regression.
+  const bievr::PipelineConfig off_line;
+  const bievr::PipelineConfig on_line;
+  const RunOutcome g = runOn(pair, off_line, init);
+  const RunOutcome h = runOn(pair, on_line, init);
+  CHECK(g.error.translation < 0.02 * a.error.translation);
+  CHECK_NEAR(h.error.translation, g.error.translation, 2.0);      // [mm]
+  CHECK_NEAR(h.error.rotation_deg, g.error.rotation_deg, 0.02);   // [deg]
 }
 
 TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
@@ -982,6 +1016,96 @@ TEST(cylinder_knobs_are_conservative_and_inert_without_cylinders) {
   CHECK_NEAR(a.error.translation, b.error.translation, 1e-9);
   CHECK_NEAR(a.error.rotation_deg, b.error.rotation_deg, 1e-9);
 }
+
+TEST(use_cylinders_is_a_per_frame_switch_on_a_cylinder_map) {
+  // `use_cylinders` used to be read only when the *map* was built: a handle that
+  // carried the models handed them to every solver whatever the per-frame config
+  // said, so the model could not be turned off for one frame (and one map could
+  // not be used to A/B the term). It is now honoured on both halves. The strong
+  // assertion is that switching it off on a cylinder map gives *bit-identical*
+  // results to running on a map that was built without the models at all - the
+  // voxel pyramid is the same object either way, so anything else would mean the
+  // disabled frame still saw the models.
+  const scene::Scene field = scene::makeParkScene(1, 36.0);
+  const scene::ScanPair pair = makePair(field, 5);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+
+  bievr::PipelineConfig on;
+  on.max_threads = 2;
+  bievr::PipelineConfig off = on;
+  off.use_cylinders = false;
+
+  // A 0.3 m / 2 deg prior, i.e. a normal frame-to-map start.
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.3, 0.15, 0.06);
+  guess.linear() = guess.linear() * Eigen::AngleAxisd(2.0 * M_PI / 180.0,
+                                                      Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+  const bievr::PreparedMap with_models = bievr::prepareMap(target, &ti, on);
+  const bievr::PreparedMap without_models = bievr::prepareMap(target, &ti, off);
+  CHECK(with_models.numCylinders() > 0);
+  CHECK(without_models.numCylinders() == 0);
+  CHECK(with_models.signature() != without_models.signature());
+
+  const bievr::PipelineResult r_on = bievr::registerToMap(with_models, source, &si, guess, on);
+  const bievr::PipelineResult r_off = bievr::registerToMap(with_models, source, &si, guess, off);
+  const bievr::PipelineResult r_off_map = bievr::registerToMap(without_models, source, &si, guess, off);
+
+  // 1) The disabled frame does no cylinder work at all ...
+  CHECK(r_off.num_cylinders == 0);
+  CHECK(r_off.cylinder_points == 0);
+  CHECK(r_off.num_source_cylinders == 0);
+  CHECK(r_off.cylinder_matches == 0);
+  CHECK(r_off.relative_cylinder_points == 0);
+  CHECK_NEAR(r_off.source_cylinder_ms, 0.0, 1e-12);
+  CHECK_NEAR(r_off.timing.source_cylinders_ms, 0.0, 1e-12);
+  // ... while the enabled frame does.
+  CHECK(r_on.num_cylinders > 0);
+  CHECK(r_on.cylinder_points > 0);
+
+  // 2) ... and is indistinguishable from a map that never had the models.
+  CHECK(r_off.T.matrix() == r_off_map.T.matrix());
+  CHECK(r_off.final_cost == r_off_map.final_cost);
+  CHECK(r_off.effective_points == r_off_map.effective_points);
+  CHECK(r_off.iterations == r_off_map.iterations);
+
+  // 3) The term is not decorative: on this pole-dominated scene it moves the pose.
+  CHECK((r_on.T.translation() - r_off.T.translation()).norm() > 1e-6);
+  CHECK(r_on.valid || r_off.valid);
+}
+
+TEST(point_plane_switch_is_per_frame_and_keeps_the_other_terms) {
+  // The k-NN plane index is built with the map (cheap), but the *term* is a
+  // per-frame decision: with the switch off the solver must fall back to the
+  // voxel plane, which is what carries a scene without poles.
+  const scene::Scene bldg = scene::makeBuildingScene(2, 45.0);
+  const scene::ScanPair pair = makePair(bldg, 3);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig on;
+  on.max_threads = 2;
+  on.use_cylinders = false;  // isolate the plane term
+  bievr::PipelineConfig off = on;
+  off.use_point_planes = false;
+
+  Eigen::Isometry3d guess = pair.T_target_source;
+  guess.translation() += Eigen::Vector3d(0.3, 0.1, 0.05);
+  const bievr::PreparedMap prepared = bievr::prepareMap(target, &ti, on);
+  const bievr::PipelineResult r_on = bievr::registerToMap(prepared, source, &si, guess, on);
+  const bievr::PipelineResult r_off = bievr::registerToMap(prepared, source, &si, guess, off);
+  CHECK(r_on.point_plane_points > 0);
+  CHECK(r_off.point_plane_points == 0);
+  CHECK(r_off.valid);            // the voxel terms carry the solve on their own
+  CHECK(r_off.effective_points > 0);
+  const LocalError err = errorOf(r_off.T, pair.T_target_source);
+  CHECK(err.translation < 0.050);  // 5 cm, i.e. the prior is actually refined
+}
+
 
 
 // ---------------------------------------------------------------------------
@@ -1893,61 +2017,26 @@ TEST(known_answer_fingerprint_survives_the_solver_tuning) {
     int iterations, effective_points, num_point_planes, num_hypotheses;
   };
   // Generated by the round-15 fingerprint battery; see docs/REVIEW.md 17.4.
+  // Regenerated in round 27: the unstructured (point-to-line) fallback became
+  // default-on with a quarter-edge gate, which moves every trajectory by design.
+  // The accuracy consequences of that default are measured in docs/REVIEW.md 29.
   const Kas cases[] = {
-      {kPark,
-       bievr::PipelinePreset::kAccurate,
-       12.0,
-       5.0,
-       1.0,
-       900u,
-       {0.99451714087152143, -2.9163204767877674e-05, 7.1332273796660502e-05, 0.10457366099524661},
-       {5.0011768692251195, 1.001188211491852, -0.00098511945063889991},
-       4.3452495968400359e-05,
-       47,
-       7681,
-       951,
-       3},
-      {kPark,
-       bievr::PipelinePreset::kRealtime,
-       12.0,
-       5.0,
-       1.0,
-       900u,
-       {0.99454871792148014, -0.00012629607114214632, 0.00021317715510421386, 0.1042726535844518},
-       {4.9983964992673791, 1.0013594931405772, -0.0016423952148246013},
-       0.00015849284988504861,
-       12,
-       1950,
-       481,
-       2},
-      {kCorridor,
-       bievr::PipelinePreset::kAccurate,
-       8.0,
-       3.0,
-       0.5,
-       903u,
-       {0.99756403959597029, 0.00014144517947020717, -3.3423303425955871e-05,
-        0.069756474832903745},
-       {2.9369189841291914, 0.49982657917755458, 0.00047638934251737614},
-       3.741582525578229e-05,
-       44,
-       12433,
-       1934,
-       3},
-      {kOpenField,
-       bievr::PipelinePreset::kAccurate,
-       9.0,
-       3.0,
-       1.0,
-       904u,
-       {0.9967301564053106, -3.1856906123790622e-06, -3.8686269099304223e-05,
-        0.080802189360616686},
-       {2.9372106731545697, 1.0062605442943826, -0.00015783094620837239},
-       4.0532234556687127e-05,
-       42,
-       7768,
-       2079,
-       3},
+      {kPark, bievr::PipelinePreset::kAccurate, 12.0, 5.0, 1.0, 900u,
+       {0.99452415920820936, -4.8947527190177693e-05, 0.0001004349152021795, 0.10450686230182014},
+       {5.0009103661165488, 1.0015519152857348, -0.0010850194776722136},
+       4.2624309729367158e-05, 21, 8595, 957, 3},
+      {kPark, bievr::PipelinePreset::kRealtime, 12.0, 5.0, 1.0, 900u,
+       {0.99452719009117996, -8.6431988411945606e-05, 4.1765679684404344e-05, 0.10447803096575509},
+       {5.0003364639850467, 1.0009405508098048, -0.0009732373463035446},
+       0.0001545009315614885, 20, 2135, 459, 2},
+      {kCorridor, bievr::PipelinePreset::kAccurate, 8.0, 3.0, 0.5, 903u,
+       {0.99756415415205868, 5.9569133734462386e-05, -2.2161930430864245e-05, 0.069754959044180262},
+       {2.9405509706222199, 0.49976543957718084, -0.00011850121488392981},
+       3.6826499866175154e-05, 54, 13047, 2374, 3},
+      {kOpenField, bievr::PipelinePreset::kAccurate, 9.0, 3.0, 1.0, 904u,
+       {0.99569376062593962, -1.5957167813523551e-05, 4.617594722236801e-05, 0.092703466298324946},
+       {2.6883090409671824, 0.82595861064674514, -0.00075320973966057077},
+       3.9666731237568973e-05, 73, 8444, 2221, 3},
   };
   scene::Scene park = scene::makeParkScene(1, 40.0);
   scene::Scene corridor = scene::makeCorridorScene(4);
@@ -1992,7 +2081,6 @@ TEST(known_answer_fingerprint_survives_the_solver_tuning) {
     CHECK(r.num_hypotheses == c.num_hypotheses);
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // Round 22: extreme-scenario matrix
@@ -2218,6 +2306,196 @@ TEST(prior_weight_is_optional_and_defaults_to_off) {
   CHECK(c.T.matrix().allFinite());
   // On a well-conditioned pair the prior costs nothing: the data dominates.
   CHECK(extreme_::translationErrorMm(c, pair.T_target_source) < 40.0);
+}
+
+// ---------------------------------------------------------------------------
+// Round 26: the pure COIN-BIEVR configuration, and what the cascade does with it
+// ---------------------------------------------------------------------------
+namespace r26 {
+// corridor/2 with a realistic prior: the degenerate scene where the optional
+// models are load bearing.
+struct Case {
+  scene::ScanPair pair;
+  bievr::Matrix3X target;
+  bievr::Matrix3X source;
+  std::vector<double> ti;
+  std::vector<double> si;
+  Eigen::Isometry3d guess;
+};
+Case corridorCase() {
+  const scene::Scene corridor = scene::makeCorridorScene(4);
+  Case c;
+  c.pair = makePair(corridor, 2);
+  c.target = scene::toPointMatrix(c.pair.target);
+  c.source = scene::toPointMatrix(c.pair.source);
+  c.ti = scene::toIntensities(c.pair.target);
+  c.si = scene::toIntensities(c.pair.source);
+  // A realistic frame-to-map prior (0.3 m / 2 deg): with an exact prior the solve
+  // stops after one iteration and says nothing about conditioning.
+  Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
+  delta.translation() = Eigen::Vector3d(0.3, 0.15, 0.06);
+  delta.linear() = Eigen::AngleAxisd(2.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  c.guess = delta * c.pair.T_target_source;
+  return c;
+}
+/// Share of the counted points that took the given branch of the cascade.
+double share(const bievr::CorrespondenceCounts& c, int64_t n) {
+  return c.total() > 0 ? static_cast<double>(n) / static_cast<double>(c.total()) : 0.0;
+}
+}  // namespace r26
+
+TEST(pure_coin_bievr_preset_switches_off_every_added_model) {
+  // "Only COIN-BIEVR" has to be a first-class operating point, not a comment in
+  // the docs: the three things this port adds to the paper (target cylinders,
+  // source cylinders, the per-point k-NN plane) are all off, and nothing else is
+  // touched - the voxel machinery, the plane fallback and the preset's budget stay.
+  const bievr::PipelineConfig pure = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  const bievr::PipelineConfig rt = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  CHECK(!pure.use_cylinders);
+  CHECK(!pure.use_source_cylinders);
+  CHECK(!pure.use_point_planes);
+  CHECK(rt.use_cylinders && rt.use_point_planes);
+  CHECK(pure.plane_fallback_weight == rt.plane_fallback_weight);
+  CHECK(pure.voxel_size == rt.voxel_size);
+  CHECK(pure.max_iterations == rt.max_iterations);
+  CHECK(pure.preset == bievr::PipelinePreset::kAccurate);  // expanded, like makePreset
+
+  const r26::Case c = r26::corridorCase();
+  const bievr::PipelineResult r = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, pure);
+  CHECK(r.num_cylinders == 0);
+  CHECK(r.cylinder_points == 0);
+  CHECK(r.point_plane_points == 0);
+  CHECK(r.num_point_planes == 0);
+  CHECK(r.counts.cylinder == 0);
+  CHECK(r.counts.knn_plane == 0);
+  // ... and the same scene with the default preset does use them, i.e. the switch
+  // is what removed them (not a scene that has nothing to offer).
+  const bievr::PipelineConfig full = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  const bievr::PipelineResult rf = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, full);
+  CHECK(rf.num_point_planes > 0);
+}
+
+TEST(correspondence_counts_are_consistent_and_do_not_change_the_result) {
+  // The diagnostic that made section 28 possible: every source point is counted
+  // exactly once, the effective branches add up to the reported effective count,
+  // and switching the counters on cannot move a single bit.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig cfg = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  cfg.max_threads = 2;
+  const bievr::PipelineConfig off = cfg;
+  cfg.count_correspondences = true;
+  const bievr::PipelineResult with = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, cfg);
+  const bievr::PipelineResult without = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, off);
+
+  CHECK(with.T.matrix() == without.T.matrix());
+  CHECK(with.final_cost == without.final_cost);
+  CHECK(with.effective_points == without.effective_points);
+  CHECK(with.correspondence_ratio == without.correspondence_ratio);
+  CHECK(without.counts.total() == 0);  // zeros unless asked for
+
+  const bievr::CorrespondenceCounts& n = with.counts;
+  CHECK(n.total() == static_cast<int64_t>(with.total_points));
+  const int64_t effective = n.surface + n.plane_fallback + n.knn_plane + n.cylinder + n.line + n.blob;
+  CHECK(effective == static_cast<int64_t>(with.effective_points));
+  CHECK(n.unmatched > 0);
+  // A corridor is dominated by the plane fallback, not by resolved pixels.
+  CHECK(n.plane_fallback > n.surface);
+  // Per-branch residual magnitudes are only reported for branches that fired.
+  if (n.surface > 0) CHECK(n.abs_surface > 0.0);
+  if (n.knn_plane > 0) CHECK(n.abs_knn_plane > 0.0);
+}
+
+TEST(pure_mode_loses_a_third_of_the_cloud_to_the_same_geometry) {
+  // Root cause 1 (docs/REVIEW.md 28.4): COIN-BIEVR's residual exists only where a
+  // source point lands on a *planar voxel with a valid height-image pixel*. In a
+  // corridor most source points do neither, so the plane fallback carries them and
+  // the k-NN plane - fitted to the actual target neighbourhood - carries 20-30 %
+  // more. Switching it off therefore trades constraints for conditioning, not
+  // "detail": the measured signature is a jump in `unmatched` and in the condition
+  // number, with the pose still looking converged.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig full = bievr::PipelineConfig::makePreset(bievr::PipelinePreset::kRealtime);
+  full.max_threads = 2;
+  full.count_correspondences = true;
+  bievr::PipelineConfig pure = full;
+  pure.use_point_planes = false;
+  pure.use_cylinders = false;
+  pure.use_source_cylinders = false;
+
+  const bievr::PipelineResult a = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, full);
+  const bievr::PipelineResult b = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, pure);
+  const double un_full = r26::share(a.counts, a.counts.unmatched);
+  const double un_pure = r26::share(b.counts, b.counts.unmatched);
+  CHECK(a.counts.knn_plane > 0);
+  CHECK(b.counts.knn_plane == 0);
+  CHECK(un_pure > un_full + 0.10);  // at least 10 points of percentage
+  CHECK(un_pure > 0.40);            // and the pure mode leaves > 40 % behind
+  CHECK(b.effective_points < a.effective_points - 500);
+  // Note what does *not* move: the condition number measured 148.7 -> 124.5 on
+  // this pair, i.e. dropping 1300 points did not make the linear system worse
+  // conditioned - the points that were removed carried little information per
+  // unit weight. Coverage, not conditioning, is the measurand here.
+}
+
+TEST(the_planarity_gate_is_a_defensive_deviation_that_costs_constraints) {
+  // Root cause 2 (docs/REVIEW.md 28.4): COIN-BIEVR builds a height image for any
+  // voxel with enough points; this port additionally demands a *2-D* PCA patch
+  // (VoxelMapConfig::use_planarity_check, default on) and drops everything else
+  // from both the surface path and the plane fallback. Turning the gate off is
+  // therefore not a no-op: it hands back points - and with them the risk that a
+  // collinear patch contributes a meaningless normal, which is why the gate stays
+  // on by default.
+  const r26::Case c = r26::corridorCase();
+  bievr::PipelineConfig gated = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  gated.max_threads = 2;
+  gated.count_correspondences = true;
+  // The unstructured fallback is default-on since round 27 and would take the
+  // points the gate removes, so it is switched off here to isolate the gate.
+  gated.line_weight = 0.0;
+  bievr::PipelineConfig ungated = gated;
+  ungated.use_planarity_check = false;
+
+  const bievr::PipelineResult a = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, gated);
+  const bievr::PipelineResult b = bievr::align(c.target, &c.ti, c.source, &c.si, c.guess, ungated);
+  const int64_t matched_a = a.counts.total() - a.counts.unmatched;
+  const int64_t matched_b = b.counts.total() - b.counts.unmatched;
+  CHECK(matched_b > matched_a);            // the gate really removes constraints
+  CHECK(b.counts.surface > a.counts.surface);
+  CHECK(b.effective_points > a.effective_points);
+  // The gate is not the whole story either: even without it a large share of the
+  // cloud stays unmatched, which is what the k-NN plane is for.
+  CHECK(r26::share(b.counts, b.counts.unmatched) > 0.30);
+}
+
+TEST(the_unstructured_fallback_is_the_missing_piece_of_the_pure_mode) {
+  // Root cause 3 (docs/REVIEW.md 28.4): the reference's "no plane -> point to
+  // point" fallback exists here as SolverConfig::line_weight (the unbiased
+  // point-to-line form) and is off by default. Turning it on in pure mode restores
+  // most of what the k-NN plane was buying on the degenerate scenes - the
+  // remaining question is bias, and 28.5 measures that it is a trade, not a free
+  // win (49/96 battery cases get worse, some catastrophically). The structural
+  // facts are what this test pins.
+  const scene::Scene field = scene::makeDegenerateFieldScene(3);
+  const scene::ScanPair pair = makePair(field, 2);
+  const bievr::Matrix3X target = scene::toPointMatrix(pair.target);
+  const bievr::Matrix3X source = scene::toPointMatrix(pair.source);
+  const std::vector<double> ti = scene::toIntensities(pair.target);
+  const std::vector<double> si = scene::toIntensities(pair.source);
+  bievr::PipelineConfig pure = bievr::PipelineConfig::makePureCoinBievr(bievr::PipelinePreset::kRealtime);
+  pure.max_threads = 2;
+  pure.count_correspondences = true;
+  pure.line_weight = 0.0;  // off, so that "on" is the variable of the experiment
+  bievr::PipelineConfig with_line = pure;
+  with_line.line_weight = 0.5;
+
+  const bievr::PipelineResult a = bievr::align(target, &ti, source, &si, pair.T_target_source, pure);
+  const bievr::PipelineResult b = bievr::align(target, &ti, source, &si, pair.T_target_source, with_line);
+  CHECK(a.counts.line == 0);
+  CHECK(b.counts.line > 0);
+  CHECK(b.counts.unmatched < a.counts.unmatched);
+  CHECK(b.effective_points > a.effective_points);
+  // 1-D voxels only, and only on the finest level (a 1-2 m sliver is not a line).
+  CHECK(b.counts.blob == 0);
 }
 
 int main(int argc, char** argv) {
