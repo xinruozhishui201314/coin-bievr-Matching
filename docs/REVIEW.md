@@ -2780,3 +2780,453 @@ because it is the only part of the frame that is both large and order-free.
 * **GPU**: only on datacenter hardware, and only as a deliberate project with a GPU CI
   runner, a CUDA toolchain and the 96-case fingerprint as the acceptance test. It is not a
   configuration flag away.
+
+## 24. Extreme scenarios: what breaks, what holds (round 22)
+
+Every round so far measured the estimator on pairs that the pipeline is *supposed* to
+solve: overlapping scans of a structured scene, a prior within a metre. Round 22 went
+looking for the edges - geometry that cannot be observed, clouds that are too sparse to
+solve, noise at the level of the voxel, a majority of junk points, missing channels, and
+priors that are metres away. The harness (`/tmp/stress.cpp`, rebuilt each round) runs 30
+such cases through `align()` in the realtime preset on 2 threads, with the prior set to
+the truth plus the listed perturbation.
+
+### 24.1 The matrix (realtime preset, 2 threads, 3 deg yaw prior unless stated)
+
+| case | valid | conv | te [mm] | re [deg] | it | eff/total | ms |
+|---|---|---|---|---|---|---|---|
+| geom/openfield (degenerate) | 0 | 0 | 73.2 | 0.26 | 24 | 4396/6000 | 548 |
+| geom/corridor (1-D) | 1 | 1 | 59.1 | 0.02 | 17 | 4725/6000 | 297 |
+| geom/single_facade | 1 | 1 | 1.7 | 0.005 | 12 | 4209/6000 | 417 |
+| geom/industrial | 1 | 1 | 2.0 | 0.014 | 3 | 3581/6000 | 249 |
+| geom/park | 0 | 0 | 10.8 | 0.009 | 18 | 3722/6000 | 392 |
+| geom/grove | 1 | 1 | 4.0 | 0.005 | 9 | 3634/6000 | 456 |
+| sparse/8x128 | 0 | 0 | 436 | 3.9 | 24 | 122/659 | 16 |
+| sparse/4x64 | 0 | 0 | 2398 | 11.9 | 24 | 4/167 | 3 |
+| dense/128x2048 | 0 | 0 | 3.9 | 0.002 | 15 | 4148/6000 | 812 |
+| noise/sigma0.10 | 0 | 0 | 24.7 | 0.08 | 16 | 2491/6000 | 360 |
+| noise/sigma0.25 | 1 | 1 | 25.3 | 0.10 | 18 | 1258/6000 | 466 |
+| robust/outliers20 | 1 | 1 | 2.7 | 0.018 | 13 | 2673/6000 | 562 |
+| robust/outliers50 | 0 | 0 | 1.9 | 0.016 | 24 | 1892/6000 | 1457 |
+| robust/nan10pct | 1 | 1 | 2.9 | 0.002 | 11 | 3702/6000 | 351 |
+| robust/duplicated | 0 | 0 | 12.3 | 0.011 | 24 | 3724/6000 | 394 |
+| robust/all_identical | 0 | **0** | 50.0 | 0 | 0 | 0/1 | 22 |
+| prior/yaw180 | **1** | 1 | **1329** | **179.6** | 19 | 3123/6000 | 370 |
+| prior/yaw90 | 0 | 0 | 1572 | 81.4 | 18 | 1458/6000 | 249 |
+| prior/yaw30_t2m | 0 | 0 | 2159 | 16.9 | 23 | 3030/6000 | 358 |
+| prior/pitch20 | 1 | 1 | 2.8 | 0.002 | 19 | 3722/6000 | 337 |
+| prior/trans100m | 0 | 1 | 99999 | 0.002 | 10 | **14/6000** | 245 |
+| prior/sparse_yaw45 | **1** | 1 | **375** | **57.2** | 12 | 2210/6000 | 469 |
+| overlap/near_only | 1 | 1 | 2.8 | 0.006 | 10 | 3383/6000 | 210 |
+| channel/no_intensity | 0 | 0 | 12.3 | 0.010 | 18 | 3722/6000 | 303 |
+| channel/intensity_gain3 | 1 | 1 | 1.7 | 0.013 | 12 | 3580/6000 | 262 |
+| config/voxel_x0.25 | 1 | 1 | 5.3 | 0.008 | 16 | 3499/6000 | 244 |
+| config/voxel_x4 | 1 | 1 | 4.7 | 0.008 | 23 | 3830/5628 | 532 |
+| config/max_src300 | 0 | 1 | 8.0 | 0.06 | 13 | 177/300 | 262 |
+
+Read the positives first: 1.7-25 mm on every scene that carries enough geometry, with 20 %
+outliers, 10 % NaNs, duplicated points, an intensity gain of 3, a 4x voxel, a 20 deg pitch
+prior or a *near-only* overlap. Those are the cases a loop-closure verifier actually meets,
+and the round found no accuracy defect in any of them.
+
+### 24.2 Finding: `valid` is a coverage flag, and it cannot be made a quality flag
+
+Two failure modes showed up together:
+
+* **False accepts.** `prior/yaw180` returns `valid=1` at 179.6 deg / 1.33 m, `prior/sparse_yaw45`
+  at 57.2 deg / 375 mm, `geom/corridor` at 59 mm with a 1-D observable direction.
+* **False rejects.** `geom/park` (10.8 mm), `dense/128x2048` (3.9 mm), `noise/sigma0.10`
+  (24.7 mm), `channel/no_intensity` (12.3 mm), `robust/duplicated` (12.3 mm) and
+  `robust/outliers50` (1.9 mm) all come back `valid=0`.
+
+The cause of the rejects is not the coverage gate but `converged`. The convergence test is
+machine-tight (`rotation_epsilon`/`translation_epsilon` 1e-7, `cost_epsilon` 1e-10): the
+robust *mean* loss plateaus around 1e-8 once the optimum is reached, so a noisy scan never
+satisfies it and simply runs into `max_iterations` - a correct 10.8 mm solve is then
+reported as not converged. Instrumenting the last accepted step per iteration shows it
+plainly: park ends at `rel=1.3e-8, |dR|=2.9e-8, |dt|=1.0e-6` and still "fails".
+
+Three candidate fixes were built and measured, and **all three were rejected**:
+
+1. **Loosen `cost_epsilon` to 1e-7** (Ceres uses 1e-6 for exactly this reason). On the
+   matrix it lifts `valid` 14 -> 22 of 28 and cuts 9 % of the run time, and it is
+   bit-identical on every well-conditioned case. But it stops degenerate scenes early:
+   a corridor creeps at ~1e-4 per iteration along its unobservable direction, and
+   stopping it early took the *fingerprint* corridor cases from 197/649 mm to 1065/1457 mm
+   (52 of 96 cases changed, 12 for the better). That is an accuracy regression bought
+   with a boolean, so it stays out.
+2. **Accept a plateaud pose in the gate** (`pose_stable`, below). Lifts `valid` to 23/28 -
+   but three *grossly wrong* solves plateau as well (`yaw90` 1.57 m, `yaw30+2m` 2.16 m,
+   degenerate field 73 mm) and become valid. A plateau says the optimizer finished, not
+   that it finished in the right place. This trades a cosmetic false reject for a
+   dangerous false accept, so the gate keeps its strict form.
+3. **A cheap quality term.** Three candidates were measured against the matrix and none
+   separates good from wrong: `cost_ratio` is 0.04-0.06 on the wrong-basin solves *and*
+   on good ones (the sweep's winner improves the finest level least), the condition number
+   reaches 180 on `yaw180` but also 140 on a correct 5.3 mm solve, and an in-solver
+   inlier count (`|r| <= delta`) sits at 0.87-1.08 for both groups - because a wrong pose
+   on a thin map still puts most points within the robust band.
+
+The honest conclusion is that no statistic of *this* cloud can tell a wrong basin from a
+right one when the scene explains both. That is a search/ambiguity problem, not a
+threshold problem, and the correct place to say so is the documentation, not a gate.
+
+### 24.3 What did ship
+
+* **`PipelineResult::pose_stable`** - "the refinement finished on its own (stationary
+  point or the pose stopped moving) with at least one correspondence", as opposed to
+  running into `max_iterations`. It is computed on the same trajectory (the last accepted
+  step's norm), so it changes no pose: the 96-case fingerprint is byte-identical. It
+  explains the `pose_stable && !valid` signature that a noisy scan produces, and it is
+  deliberately *not* part of `valid` (see 24.2, item 2).
+* **`converged` is no longer true for a cloud with zero correspondences.** With every
+  point identical the normal equations are empty, there is nothing to decrease, and the
+  loop exits on its first pass - which used to be reported as "converged" with 0
+  iterations and 0 effective points (a 50 mm-error "solution"). `converged` now requires
+  at least one contribution; `pose_stable` follows.
+* **`PipelineConfig::prior_translation_weight` / `prior_rotation_weight`** - the soft
+  prior towards the caller's guess already existed in `SolverConfig` but was unreachable
+  through `align()`. It is now exposed, defaults to 0 (previous behaviour, bit for bit),
+  and documented with its measured trade-off (24.4).
+* **Five tests** pinning the matrix's contract: finiteness and honesty on identical/NaN/
+  duplicated/outlier/no-intensity clouds, refusal on sparse input, the `pose_stable`
+  semantics, and that the prior defaults to off (`test/test_bievr.cpp`). Suite: 54 tests,
+  31 753 checks, 0 failures.
+
+### 24.4 The soft prior is a trade-off knob, not a fix for ambiguity
+
+Measured on the same matrix, `prior_translation_weight = prior_rotation_weight = w`:
+
+| case | w=0 | w=1 | w=10 | w=100 |
+|---|---|---|---|---|
+| prior/yaw180 | 1329 mm / 179.6 deg | 406 / 179.6 | 159 / 179.9 | 17 / **169.1** |
+| prior/yaw90 | 1572 / 81.4 | 891 / 77.3 | 513 / 75.2 | 27 / **76.5** |
+| prior/yaw30_t2m | 2159 / 16.9 | 2207 / 30.5 | 2029 / 35.6 | 2001 / 36.4 |
+| prior/sparse_yaw45 | 375 / 57.2 | 340 / 45.8 | 154 / 45.6 | 6.4 / **31.0** |
+
+A strong weight makes the *translation* look good by pulling it towards the guess while
+the rotation error stays at 169 deg - and the result then reports `valid=1`. So the prior
+must not be a default; it is for callers who genuinely trust their prior (odometry) and
+want to stop the estimator from wandering into a wrong basin. For a loop-closure verifier
+without a prior, the matrix says the pipeline cannot recover a 30 deg / 2 m prior error on
+these scenes, and no cheap flag will tell you it failed.
+
+### 24.5 Performance: the outlier case is map build, not the solver
+
+The three slowest cases are `robust/outliers50` (1457 ms), `dense/128x2048` (812 ms) and
+`robust/outliers20` (562 ms) against 392 ms for plain park. The stage timings say where it
+goes - `PipelineTiming` for the same runs:
+
+| case | map_build | cylinders | point planes | refine | polish | sweep |
+|---|---|---|---|---|---|---|
+| geom/park | 168 | 24 | 20 | 51 | 17 | 46 |
+| robust/outliers20 | 335 | 48 | 52 | 49 | 14 | 51 |
+| robust/outliers50 | **982** | 118 | 135 | 57 | 24 | 53 |
+
+The solver is flat (51 -> 57 ms); *map construction* grows 5.8x for 1.5x the points when
+half of them are diffusely scattered. That is a `prepareMap()` property (the diffuse
+points inflate the voxel set and the per-voxel work), and it is a one-time cost per map:
+the per-frame path (`registerToMap` on a prepared map, 22.5) does not pay it. Making
+`prepareMap` fast on hostile clouds is a separate piece of work with its own bit-identity
+question, so it is listed as an open item rather than patched under time pressure.
+
+## 25. Map construction: cutting the one-off build in half (round 23)
+
+`prepareMap()` is the target side of the pipeline: three pyramid levels of
+bump/intensity voxel maps, the cylinder model, the per-point k-NN plane index and
+(optionally) the metric index. Once per map - but in the one-shot path and for
+every map a mapper adds, it is on the critical path, and round 22 showed it
+dominates the hostile-cloud case (982 of 1457 ms). This round rebuilt it from the
+stage timings up. Everything below is **bit-identical** on the 96-case
+fingerprint: poses, costs, iteration counts, correspondence counts and every
+diagnostic are unchanged, and the map is the same map.
+
+### 25.1 Where the time actually went
+
+Instrumenting `prepareMap()` end to end (park, realtime preset, one thread per
+level, `BE_MAPPROF` hook removed again) gave a clear ordering:
+
+| stage | park/1 | park/5 | note |
+|---|---|---|---|
+| per-level `integrate()` | 48.3 + 31.9 + 16.6 ms | 3x that | 75-85 % of the build |
+| of which `updateBumpImage` | 32.6 / 25.3 / 14.1 ms | | **83 % of the per-voxel loop** |
+| of which `updateNormal` (PCA) | 1.7 ms | | the 3x3 eigen solve is *not* the problem |
+| sort + group + indexes | 1.6 + 5.3 + 3.2 ms | | |
+| cylinders / plane index | 6 + 6 ms | 21 + 19 ms | |
+
+The culprit inside `updateBumpImage` was the masked Gaussian: a 13x13 patch at a
+5x5 kernel is 169 windows x 25 taps x 2 images = ~8.5 k tap iterations **per
+voxel**, and it ran for every *changed* pixel - including the ~160 of 169 whose
+mask is zero, i.e. pixels that a voxel holding 10 returns cannot possibly have
+information about.
+
+### 25.2 The four changes
+
+1. **Smooth only the pixels that are defined.** Every consumer of a smoothed
+   image (`sampleMaskedBilinear`, `...WithGradient`, `computeScore`,
+   `computeIntensityStructure`) gates its stencil on the same mask, so a pixel
+   with `weights == 0` is unreadable by construction: its smoothed value cannot
+   reach a residual, a score or a pose. Those pixels are now written as 0 and
+   skipped; the ~10 readable pixels of a patch keep the *exact* reference
+   accumulation order (ky ascending, then kx ascending, double accumulator), so
+   every readable value is bit-identical. Window bounds are clamped once per
+   pixel instead of four compares per tap, and the three images are walked
+   through row pointers. **`updateBumpImage`: 32.6 -> 8.3 ms per level (3.9x).**
+2. **A batch-only map does not do incremental bookkeeping.** `prepareMap` builds
+   a map that is never integrated again, so it sets the new
+   `VoxelMapConfig::batch_only`: no LRU list node per voxel, no `pending_points`
+   buffer, and - the big one - **no voxel at all for a hash group that cannot
+   reach `min_points_per_voxel`**. Such a voxel can never be observed in a
+   one-shot build, and nothing ever reads an unobserved one: both flat indexes
+   are built from observed voxels, the solver only returns observed ones, and
+   `forEachObservedVoxel` filters them. In a diffuse cloud this is most of the
+   work: half a million scattered returns used to become half a million one-point
+   voxels, with a hash node, a `Voxel` and an index entry each.
+3. **Byte masks instead of `Eigen::MatrixXi`.** `changed` / `changed_dilated` were
+   two heap matrices allocated per voxel and per call; they are now one
+   `std::vector<uint8_t>` sized in place, reused per thread.
+4. **One worker set for all target-side jobs.** The pyramid levels, the cylinder
+   extraction, the plane index and the metric index are independent jobs that used
+   to run strictly one after another, leaving a core idle for a third of the
+   build. They now share one dynamic job queue. Each job writes only its own
+   object, so neither the thread count nor the schedule can change a value.
+
+### 25.3 What it buys
+
+`prepareMap()`, min of 3, 2 cores (`/tmp/frame23.cpp`; the per-frame column is
+`registerToMap` on the already-prepared map):
+
+| case | rt before | rt after | | acc before | acc after | |
+|---|---|---|---|---|---|---|
+| park/1 | 66.8 ms | **34.3 ms** | x1.95 | 142.6 ms | **48.4 ms** | x2.95 |
+| park/5 | 218.7 | **121.1** | x1.81 | 454.7 | **193.1** | x2.35 |
+| grove/7 | 326.7 | **194.8** | x1.68 | 779.0 | **378.5** | x2.06 |
+| indust/6 | 175.0 | **103.1** | x1.70 | 443.9 | **282.8** | x1.57 |
+| per frame (park/1) | 87.1 | 85.6 | unchanged | 562.9 | 574.6 | unchanged |
+| per frame (park/5) | 119.9 | 119.0 | unchanged | 670.1 | 635.0 | unchanged |
+
+The one-shot `align()` (build + frame) follows: park/1 171.8 -> 131.4 ms, park/5
+381.2 -> 278.1, grove/7 543.3 -> 423.3, indust/6 293.3 -> 208.0 (realtime), and
+741.5 -> 653.0 / 1255.9 -> 920.0 / 2044.8 -> 1611.1 / 921.3 -> 773.8 (accurate).
+
+Round 22's hostile cloud - the case that motivated all this - improves most,
+because it is made of one-point voxels: **park/5 + 50 % diffuse outliers 905 ->
+282 ms (x3.2)**, park/1 + 50 % 154 -> 62 ms (x2.5).
+
+The per-frame path is deliberately untouched: it never re-built the map, and
+`registerToMap` numbers stay inside the noise floor of this 2-core host.
+
+### 25.4 Accuracy
+
+Unchanged, and provably so: the 96-case fingerprint (4 seeds x 6 scenes x 2
+presets x 2 priors, 17 significant digits for pose, cost, iterations,
+correspondence counts, fitness, inliers, condition number, degeneracy, cylinder
+and plane counts) is **byte-identical** after every one of the four changes, and
+the full suite is unchanged at 54 tests.
+
+One accuracy experiment was run and **rejected**: building the coarse levels from
+the *full-resolution* cloud instead of the progressively thinned one (an
+"equivalent" sampling that gives each coarse voxel more raw returns). It is not
+neutral - median translation error 2.47 -> 2.82 mm over the 96 cases, with the
+corridor cases 197 -> 1152 mm - so the progressive thinning stays. The
+observation worth keeping is that map *sampling* choices move accuracy by an
+order of magnitude on degenerate scenes: the map build is cheap to experiment
+with, and it is not where the remaining accuracy budget should be spent blindly.
+
+### 25.5 Three contract notes
+
+* **Smoothed images are defined where their mask is positive** (and are 0
+  elsewhere). That was already true for every consumer; it is now written down on
+  `Voxel::bump_smoothed` / `intensity_smoothed`, and the reference-convolution
+  test checks that domain explicitly.
+* **`PipelineTiming::map_build_ms` is now the wall clock of the whole target-side
+  pool** (levels + cylinders + plane index + metric index), and the per-stage
+  fields are durations of jobs *inside* it, so they overlap and must not be summed
+  into it. In the one-shot path `align()` no longer adds `metrics_ms` a second
+  time.
+* **`VoxelMap::numVoxels()` counts fewer voxels for a batch-only map** (the
+  unobservable ones are not created). `numObservedVoxels()`, i.e. everything the
+  pipeline reports, is unchanged.
+
+### 25.6 What is left
+
+* The k-NN tree build (`NearestNeighborIndex::build`, 6-45 ms) is still
+  single-threaded: a recursive median split is sequential per node, and making it
+  a level-synchronous build is a self-contained piece of work with its own
+  determinism argument.
+* `VoxelMap::entries_` is a `std::unordered_map` with node-per-voxel allocation.
+  A flat open-addressing map (abseil / tsl::robin_map style) would cut the
+  remaining hash traffic, but the solver holds `const Voxel*` across calls, so the
+  value type has to move to stable arena storage first - not a drop-in.
+* The hostile-cloud case is now 282 ms, of which the remaining bulk is genuine
+  per-voxel geometry work on ~150 k voxels. A cap on the number of map voxels per
+  unit volume (an occupancy prior) would cut it further but changes what the map
+  contains, so it is a product decision, not an optimisation.
+
+## 26. Per-frame registration: from the profile down to the one thing that paid (round 24)
+
+Round 23 took the one-off map build down. This round targets the *per-frame* side,
+`registerToMap()`, with the same rule: an optimisation counts only if the 96-case
+fingerprint stays byte-identical, or if it moves accuracy in a *measured*,
+non-negative direction. The answer turned out to be the same as in round 23 - one
+clean win, three clean negative results - so the negative results are written down
+here with their numbers instead of being quietly dropped.
+
+### 26.1 How it was measured
+
+Two instruments, both temporary and both removed again:
+
+* **Per-probe counters and cycle buckets inside one linearisation.** `runChunk`
+  was instrumented with `rdtsc` buckets around the cylinder probe, the voxel
+  cascade, the k-NN plane query, the voxel-plane fallback, the photometric block
+  and the record replay, plus a hit counter for each. The counters are exact; the
+  buckets inflate every block by the cost of the two `rdtsc` reads around it
+  (20-40 cycles), so they are read as *shares*, never as absolute times.
+* **Ablation with the instrumented build removed again**: each term of the solver
+  disabled in turn, and `registerToMap` timed.
+
+Timing on this host has a **±10 % run-to-run floor**, so every number below is the
+median of 12 registrations per run, with the old and the new binary alternating in
+three rounds; per-case "change" compares the median of those three medians. Single
+`min`-of-3 numbers (as used in earlier rounds) were not good enough to separate
+this round's effect from the noise.
+
+### 26.2 What the profile says
+
+One registration on `park/1` (44 109 source points, realtime preset, 2 threads)
+performs ~15 full-cloud linearisation passes and ~2.5 M point-passes. Counted per
+pass:
+
+| probe | attempts | hits | share of the loop | note |
+|---|---|---|---|---|
+| point-to-cylinder | 2.53 M | 10 138 (0.4 %) | 13-17 % | 99.3 % of the probes land in an **empty** grid cell |
+| voxel cascade (one level) | 2.51 M | 113 k (4.5 %) | 16-21 % | a single `resolveFast` + masked bilinear |
+| per-point k-NN plane | 2.02 M | 108 k (5.3 %) | 19-22 % | KD-tree descent, ~50 % of them find no patch |
+| voxel-plane fallback | on every cascade miss | 522 k (20 %) | 2 % | the *cheap* term that carries most correspondences |
+| photometric | 269 k | - | ~1 % | and it *pays for itself*: disabling it made park/1 rt **slower** (85.2 vs 78.9 ms) |
+
+Three things follow, and they are what this round had to choose between:
+
+1. **The per-point work is dominated by probes that miss.** 96 % of cascade
+   lookups, 99.6 % of cylinder probes and 95 % of k-NN queries produce nothing.
+2. **The cheapest correspondence wins most often.** The voxel plane (`normal · (p
+   - c)`, no tree, no sampling) produces 20 % of the point-passes' matches for 2 %
+   of the loop - and it is the *fallback*, tried last.
+3. **A frame is two whole pyramids.** In all 96 fingerprint cases the sweep
+   refines 2 or 3 hypotheses, i.e. the direct pyramid plus at least one candidate
+   pyramid, and then a polish pass on the winner. That structure, not the map, is
+   the frame budget.
+
+### 26.3 What shipped: a dense CSR cylinder grid
+
+The cylinder probe runs once per point per pass, *before* the cascade (the
+priority is deliberate, see 15). Its spatial hash holds the poles of the scene, and
+the measurement above says the probe is almost always asking about a cell that
+holds no cylinder at all - so the whole probe was a hash of three 64-bit keys that
+missed, 13-17 % of the linearisation loop.
+
+`Solver` now keeps a **dense CSR mirror** of the same grid:
+
+* identical cell definition (`floor(p / cylinder_cell_)`), identical padding, so a
+  cell is either present with the same candidate list or absent;
+* the per-cell candidate vector is reproduced **in its original insertion order**
+  (count, prefix-sum, then scatter), so the "closest cylinder wins" tie-break sees
+  the same sequence - the residual is not merely close, it is the same double;
+* a flat index replaces the hash: three multiplies, a bounds test and two array
+  reads. Empty cell = two equal offsets = `false`, in a handful of cycles;
+* the bounding box is guarded (4 M cells): a pathological extent (one pole far
+  from the rest) falls back to the hash map instead of allocating a huge array.
+
+The grid is also **not rebuilt when the same cylinder list with the same gate is
+attached again** - the pipeline builds ~10 solvers per registration (one per level,
+per hypothesis, the polish and its guard) and every one of them used to rebuild the
+hash and (now) the mirror.
+
+Both changes are re-derivations, not approximations: 96/96 fingerprint cases
+byte-identical (poses, per-level costs, iteration counts, correspondence
+diagnostics), and the 54-test suite passes unchanged (7 434 613 checks).
+
+### 26.4 What it buys
+
+`registerToMap()` on a prepared map, 2 cores, median of 12 registrations per run,
+old and new alternating, three rounds (`/tmp/abb.cpp`, `park/1`/`park/5` use the
+park scene, `grove/7` the grove):
+
+| case | realtime before (medians) | realtime after | change |
+|---|---|---|---|
+| park/1 | 94.3 / 87.4 / 89.7 ms | 79.9 / 81.2 / 81.9 ms | **-9 %** |
+| park/5 | 124.6 / 120.6 / 126.7 ms | 114.2 / 114.7 / 117.5 ms | **-8 %** |
+| grove/7 | 160.7 / 158.7 / 168.9 ms | 152.2 / 156.5 / 150.9 ms | **-5 %** |
+
+Accurate preset (`min` of 6 registrations, two rounds - the 400-900 ms runs drift
+more than the 80-160 ms ones, so only the direction is claimed here):
+
+| case | acc before | acc after | change |
+|---|---|---|---|
+| park/1 | 551.5 ms | 529.6 ms | -4 % |
+| park/5 | 617.8 ms | 596.6 ms | -3 % |
+| grove/7 | 1113.8 ms | 1043.6 ms | -6 % |
+
+The gain is smaller than round 23's 1.7-3x because the target was different: a map
+build is a few big loops that can be made to do less work, a registration is 15
+passes of which ~54 % is three spatial probes that are already a hash lookup and a
+sampler. What is left of the cylinder probe is now a flat index; the cascade and
+the k-NN query are what remains, and 26.6 says why they were not touched this round.
+
+### 26.5 Three negative results (built, measured, reverted)
+
+**a) Sharing the per-point plane cache across a registration's solvers.** Each
+`Solver` owns the per-point memory of the k-NN planes, and a registration builds
+~15 of them, so the same source point was re-queried in every pass. The cache was
+hoisted into a per-level object shared by every solver of that level (identity:
+source array + target index, reset when either changes). Measured: `planeAt` calls
+went from 696 860 to 694 128 per four registrations (-0.4 %), wall time unchanged,
+and the *result changed* (`eff` 1979 -> 1986, iterations 19 -> 13): the planes are
+re-queried because the points really do move more than `point_plane_refresh`
+between passes, and the passes that hit the cache were the ones whose pose had
+barely moved - i.e. the ones where it did not matter. Reverted.
+
+**b) Running the sweep candidate's pyramid beside the direct pyramid.** The two
+pyramids are independent, and the fingerprint shows a candidate is refined in
+96/96 cases, so the second one was moved onto the second thread (`max_threads`
+split in half, `PipelineTiming` booked the overlapped block once). The fingerprint
+stayed **byte-identical** - a solve is chunk-ordered, so it produces the same bits
+at any thread count - but there was no speed-up: park/1 85.2 vs 79.9 ms, park/5
+106.7 vs 114.2 ms, grove/7 152.6 vs 152.2 ms. A single solve already saturates both
+cores (it is memory-bound long before it is thread-starved), so overlapping two of
+them only halves each one's thread budget. On an 8-core machine this would pay;
+on this host it cannot be demonstrated, and an undemonstrated win is not a win.
+Reverted (the patch is described here so it can be re-tried where the cores exist).
+
+**c) Remembering a *failed* k-NN lookup.** Only the points the cascade and the
+voxel plane both miss reach the k-NN term, and re-running its descent for them in
+every iteration is the single largest per-point cost of the linearisation. Caching
+"no patch here", under the same `point_plane_refresh` rule the successful case uses,
+gave the biggest speed-up of the whole round: park/1 rt 81.6 -> 59.3 ms (-27 %),
+grove/7 rt 149 -> 107 ms (-28 %), park/5 115 -> 107 ms. It also **lost accuracy**:
+corridor 108 -> 550 mm (rt) and 330 -> 738 mm (acc), building 1.23 -> 1.63 mm.
+The reason is structural - the first evaluation of a pass happens at the level's
+*entry* pose, where "no patch within `max_distance`" is a verdict about a pose that
+is still wrong, and reusing it for the rest of the pass keeps those points out of
+the problem for exactly the iterations that would have fixed them (iterations fell
+19 -> 13). Tightening the reuse lever tenfold (0.02 m) did not recover it
+(corridor 108 -> 550 mm again), which confirms the mechanism. Reverted; a
+*pose-consistent* version (invalidate the verdict when the pose, not the point, has
+moved) is the honest way to get this win, and it needs the solver to know the pose
+of the last evaluation - a change to the linearisation contract, not a cache tweak.
+
+### 26.6 What is left, in the order it should be attacked
+
+1. **The k-NN plane query, made pose-consistent** (26.5c). Worth 20-25 % of a
+   frame and it is blocked only by the invalidation rule; the fix is to compare
+   against the pose the verdict was taken at, not the point's displacement.
+2. **A dense mirror of the voxel map, for the cascade resolve.** The cascade is one
+   `resolveFast` per point per pass (16-21 % of the loop) over a hash of
+   `int64` cells. A dense `cell -> voxel` array over the map's bounding box (with
+   the same 4 M-cell guard and the same fallback) is the exact analogue of 26.3 for
+   the biggest remaining probe - but the map is a public class that `integrate()`
+   mutates, so the mirror needs an invalidation rule first.
+3. **The two-pyramid frame.** 96/96 cases pay for a full candidate pyramid; on a
+   machine with spare cores, 26.5b is already written and bit-identical, and it
+   becomes a real win as soon as one solve no longer saturates the machine (more
+   cores, or a cheaper per-point loop).

@@ -176,6 +176,16 @@ struct SolverConfig {
 
   double rotation_epsilon = 1e-7;      ///< [rad]
   double translation_epsilon = 1e-7;   ///< [m]
+  /// Step below which the pose counts as *plateaued* [rad] / [m]. The epsilons
+  /// above are machine-tight on purpose: they must not stop a degenerate scene
+  /// that is still creeping along its unobservable direction (a corridor keeps
+  /// improving at ~1e-4 per iteration, and stopping it early cost 0.9 m of
+  /// accuracy - measured). A noisy scan, in contrast, plateaus with steps of
+  /// 1e-8 rad and then runs into max_iterations with converged=false, which used
+  /// to report a *correct* 10.8 mm solve as invalid. These looser thresholds only
+  /// decide that flag: they never stop an iteration, so no pose moves.
+  double plateau_rotation_epsilon = 1e-4;
+  double plateau_translation_epsilon = 1e-4;
   double cost_epsilon = 1e-10;         ///< relative cost improvement to stop
 
   /// Project the LM update onto the well conditioned subspace of H. Directions
@@ -222,6 +232,15 @@ struct SolverConfig {
 struct SolverResult {
   bool converged = false;
   bool valid = false;  ///< converged AND enough correspondences
+  /// True when the pose stopped moving (last accepted step below
+  /// plateau_*_epsilon) or the loop hit a stationary point, and at least one
+  /// correspondence contributed. Set on the *same* trajectory as `converged`, so
+  /// it never changes a pose. A noisy scan plateaus at its noise floor and never
+  /// reaches the machine-tight stationary-point epsilons, so this is what
+  /// distinguishes "the refinement finished" from "it ran into max_iterations".
+  /// It is deliberately *not* what `SolverResult::valid` is computed from: a
+  /// wrong-basin solve plateaus too (measured, docs/REVIEW.md 24).
+  bool pose_stable = false;
   int iterations = 0;
   int effective_points = 0;      ///< points with a geometric correspondence
   int point_plane_points = 0;    ///< of which took the per-point (k-NN) plane
@@ -378,6 +397,31 @@ class Solver {
     size_t operator()(const CylinderCell& c) const;
   };
   std::unordered_map<CylinderCell, std::vector<int>, CylinderCellHash> cylinder_grid_;
+  void buildDenseCylinderGrid();
+  bool cylinderCandidates(const Vector3d& p, const int32_t** begin, const int32_t** end) const;
+  /// Dense CSR mirror of `cylinder_grid_` (same cells, same per-cell order).
+  /// Measured: 99.3 % of the cylinder probes land in an empty cell, so the probe
+  /// was a hash lookup that almost always missed - 13 % of the linearisation
+  /// loop. A flat index answers the miss case in a few cycles and yields the
+  /// *identical* per-cell candidate list, so the residuals are bit-for-bit
+  /// unchanged. Built only when the bounding box is small enough; otherwise the
+  /// hash map is used as before.
+  struct CylinderDense {
+    int64_t nx = 0, ny = 0, nz = 0;
+    int64_t x0 = 0, y0 = 0, z0 = 0;
+    std::vector<int32_t> start;  ///< nx*ny*nz + 1 offsets into `items`
+    std::vector<int32_t> items;  ///< cylinder indices, insertion order per cell
+    bool usable() const { return !items.empty(); }
+  };
+  CylinderDense cylinder_dense_;
+  /// The cylinder list the grid was built for, and the gate it used: the pipeline
+  /// attaches the same list to every solver it builds (one per level, per
+  /// hypothesis, the polish and its guard), and rebuilding a hash of a few
+  /// hundred poles plus its dense mirror each time is pure waste when neither
+  /// the list nor the gate changed. Both are part of the identity, so a stale
+  /// grid can never be used.
+  const std::vector<Cylinder>* cylinder_grid_source_ = nullptr;
+  double cylinder_grid_gate_ = -1.0;
   double cylinder_cell_ = 0.5;
   /// Optional coarser maps used *only* for the photometric residual. The
   /// geometric residual needs the finest patch (a coarse height image is a

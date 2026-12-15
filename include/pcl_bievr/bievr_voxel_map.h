@@ -53,10 +53,15 @@ struct Voxel {
   Isometry3d T_O_W = Isometry3d::Identity();
 
   Eigen::MatrixXf bump_img;       ///< mean height per pixel [m]
-  Eigen::MatrixXf bump_smoothed;  ///< Gaussian smoothed bump image (residual target)
+  /// Gaussian smoothed bump image (the residual target). Defined where `weights`
+  /// is positive - which is exactly where the samplers can read it, because they
+  /// all gate the stencil on the same mask. Masked-out entries are 0.
+  Eigen::MatrixXf bump_smoothed;
   Eigen::MatrixXf weights;        ///< per pixel accumulated weight, 0 = invalid
   Eigen::MatrixXf intensity_img;       ///< mean intensity per pixel
-  Eigen::MatrixXf intensity_smoothed;  ///< Gaussian smoothed intensity image
+  /// Smoothed intensity image; defined where `intensity_weights` is positive, 0
+  /// elsewhere (same contract as bump_smoothed).
+  Eigen::MatrixXf intensity_smoothed;
   Eigen::MatrixXf intensity_weights;   ///< intensity validity/weight, 0 = invalid
 
   /// S = sum over pixels of g g^T with g the intensity gradient; a measure of how
@@ -121,6 +126,31 @@ struct VoxelMapConfig {
   /// Compute the photometric structure tensor (only needed for diagnostics /
   /// informed sampling; off by default to keep map updates cheap).
   bool compute_intensity_structure = false;
+  /// The map is built once and then only read (PreparedMap / scan-to-map). Such a
+  /// map never needs the two pieces of state that exist for *incremental*
+  /// updates:
+  ///   * the LRU list (one heap node per voxel), which exists only to evict the
+  ///     least recently used voxel when max_voxels is exceeded - meaningless for
+  ///     a map that will not be integrated again, and in a batch build the list is
+  ///     pure allocation traffic;
+  ///   * `Voxel::pending_points` (the returns buffered for a voxel that has not
+  ///     gathered min_points_per_voxel yet), which only matters if a later
+  ///     integrate() can make that voxel observable.
+  /// A group of returns that cannot reach min_points_per_voxel in one call also
+  /// skips its voxel entirely (it could never become observable).
+  ///
+  /// Setting it skips both. Results are unchanged for a build-then-query map,
+  /// because neither piece of state is ever read by the solver (the pose, the
+  /// residuals and every diagnostic are bit-identical; ~30 % of the map-build
+  /// time on a single scan is bookkeeping of this kind). It also disables the
+  /// max_voxels eviction, which is by definition a no-op on a map whose LRU list
+  /// is the reason eviction has an order in the first place.
+  ///
+  /// Consequence, and the reason this is a flag rather than always-on: a
+  /// batch-only map is meant to be integrated *once*. Calling integrate() again
+  /// still works for voxels that already exist, but a group skipped this way was
+  /// never buffered, so it cannot be completed by a later call.
+  bool batch_only = false;
 };
 
 /// The BIEVR / COIN-BIEVR voxel map.
@@ -291,6 +321,28 @@ class VoxelMap {
     double v_min = 0.0;
   };
 
+  /// A per-pixel 0/1 flag plane, column major like the Eigen images it
+  /// accompanies. This used to be an `Eigen::MatrixXi` allocated per voxel and
+  /// per call (two of them, on a 13x13 patch, for every voxel of every level);
+  /// a plain byte buffer that is resized in place keeps the allocations off the
+  /// per-voxel path. The values are unchanged (0 or 1).
+  struct ChangeMask {
+    int rows = 0;
+    int cols = 0;
+    std::vector<uint8_t> data;  ///< size rows*cols, index = y + x*rows
+    void reset(int r, int c, uint8_t value) {
+      rows = r;
+      cols = c;
+      data.assign(static_cast<size_t>(r) * static_cast<size_t>(c), value);
+    }
+    uint8_t& at(int y, int x) {
+      return data[static_cast<size_t>(y) + static_cast<size_t>(x) * static_cast<size_t>(rows)];
+    }
+    uint8_t at(int y, int x) const {
+      return data[static_cast<size_t>(y) + static_cast<size_t>(x) * static_cast<size_t>(rows)];
+    }
+  };
+
   struct Entry {
     Voxel voxel;
     std::list<uint64_t>::iterator lru_it;
@@ -304,12 +356,12 @@ class VoxelMap {
   bool updateNormal(Voxel& voxel);
   bool updateBumpImage(const std::vector<MapPoint>& points, Voxel& voxel, bool normal_change);
   ImageBounds computeImageSize(const Voxel& voxel, const Vector3d& reference_point) const;
-  void reprojectImage(Voxel& voxel, const ImageBounds& bounds, Eigen::MatrixXi& changed);
-  void writePoints(const std::vector<MapPoint>& points, Voxel& voxel, Eigen::MatrixXi& changed);
-  void dilateMask(const Eigen::MatrixXi& changed, const Eigen::MatrixXf& weights,
-                  Eigen::MatrixXi& changed_dilated) const;
+  void reprojectImage(Voxel& voxel, const ImageBounds& bounds, ChangeMask& changed);
+  void writePoints(const std::vector<MapPoint>& points, Voxel& voxel, ChangeMask& changed);
+  void dilateMask(const ChangeMask& changed, const Eigen::MatrixXf& weights,
+                  ChangeMask& changed_dilated) const;
   void maskedGaussianSmooth(const Eigen::MatrixXf& image, const Eigen::MatrixXf& mask,
-                            const Eigen::MatrixXi& changed, Eigen::MatrixXf& image_smooth) const;
+                            const ChangeMask& changed, Eigen::MatrixXf& image_smooth) const;
   void computeScore(Voxel& voxel) const;
   void computeIntensityStructure(Voxel& voxel) const;
   Vector3d voxelOrigin(const Vector3d& point) const;

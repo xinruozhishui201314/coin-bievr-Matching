@@ -406,6 +406,10 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     map_config.min_inplane_ratio = config.min_inplane_ratio;
     map_config.smooth_radius = std::max(1, config.smooth_radius);
     map_config.use_intensity = target_intensity_ok;
+    // A prepared map is built once and only queried afterwards (see
+    // PreparedMap), so the incremental bookkeeping (LRU order, pending points)
+    // is dead weight here.
+    map_config.batch_only = true;
     map_config.max_threads = 1;  // the level loop itself is the parallelism here
 
     levels[static_cast<size_t>(l)] = std::make_unique<PreparedLevel>(voxel, pixel, delta, map_config);
@@ -434,24 +438,77 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     // solver reads.
     level.map.releaseBuildImages();
   };
+  // Cylinders and the per-point plane index are target-side jobs about the *cloud*
+  // rather than the pyramid, so they are independent of the levels and of each
+  // other. They used to run one after another once the level pool had finished,
+  // which left a core idle for a third of the build; now all of them are jobs on
+  // one worker set. Every job writes only its own object, so the schedule - and
+  // the thread count - cannot change a value: the built map and every diagnostic
+  // stay bit-identical (96-case fingerprint).
+  std::vector<Cylinder>& cylinders = impl.cylinders;
+  PointPlaneIndex& point_planes = impl.point_planes;
+  const bool want_cylinders = config.use_cylinders &&
+                              static_cast<int64_t>(target.cols()) >= config.min_cylinder_points;
+  const bool want_point_planes = config.use_point_planes && config.point_plane_weight > 0.0 &&
+                                 static_cast<int64_t>(target.cols()) >= config.min_point_plane_points;
+  const bool want_metrics = config.compute_fitness_metrics && target.cols() > 0;
+  const auto runJob = [&](int job) {
+    if (job < num_levels) {
+      buildLevel(job);
+      return;
+    }
+    job -= num_levels;
+    if (want_cylinders && job-- == 0) {
+      const auto start = std::chrono::steady_clock::now();
+      std::vector<Cylinder> extracted = extractCylinders(target, config.cylinder);
+      cylinders = std::move(extracted);
+      impl.timing.cylinders_ms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - start).count();
+      return;
+    }
+    if (want_point_planes && job-- == 0) {
+      PointPlaneConfig pp = config.point_plane;
+      const auto start = std::chrono::steady_clock::now();
+      point_planes.build(target, pp);
+      impl.timing.point_planes_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - start).count();
+      return;
+    }
+    if (want_metrics) {
+      const auto metric_start = clockNow();
+      if (target.cols() > config.max_metric_target_points) {
+        gridThin(target, nullptr, config.voxel_size * 0.5, config.max_metric_target_points,
+                 impl.metric_target, nullptr);
+      } else {
+        impl.metric_target = target;
+      }
+      impl.metric_index.build(impl.metric_target);
+      impl.metric_index_ok = true;
+      impl.timing.metrics_ms = msSince(metric_start);
+    }
+  };
+  const int num_jobs = num_levels + (want_cylinders ? 1 : 0) + (want_point_planes ? 1 : 0) +
+                       (want_metrics ? 1 : 0);
   {
-    int level_threads = (config.max_threads > 0)
-                            ? config.max_threads
-                            : static_cast<int>(std::thread::hardware_concurrency());
-    if (level_threads <= 0) level_threads = 1;
-    level_threads = std::min(level_threads, num_levels);
-    if (level_threads <= 1) {
-      for (int l = num_levels - 1; l >= 0; --l) buildLevel(l);
+    int workers = (config.max_threads > 0) ? config.max_threads
+                                           : static_cast<int>(std::thread::hardware_concurrency());
+    if (workers <= 0) workers = 1;
+    workers = std::min(workers, num_jobs);
+    if (workers <= 1) {
+      // Coarsest first, as before, so a serial build visits the levels in the same
+      // order it used to.
+      for (int j = num_levels - 1; j >= 0; --j) runJob(j);
+      for (int j = num_levels; j < num_jobs; ++j) runJob(j);
     } else {
-      std::atomic<int> next_level{0};
+      std::atomic<int> next_job{0};
       std::vector<std::thread> pool;
-      pool.reserve(static_cast<size_t>(level_threads));
-      for (int t = 0; t < level_threads; ++t) {
+      pool.reserve(static_cast<size_t>(workers));
+      for (int t = 0; t < workers; ++t) {
         pool.emplace_back([&]() {
           while (true) {
-            const int l = next_level.fetch_add(1);
-            if (l >= num_levels) break;
-            buildLevel(l);
+            const int j = next_job.fetch_add(1);
+            if (j >= num_jobs) break;
+            runJob(j);
           }
         });
       }
@@ -459,53 +516,12 @@ PreparedMap prepareMap(const Matrix3X& target, const std::vector<double>* target
     }
   }
 
+  // The pool above is the whole target-side build now, so this is its wall clock;
+  // cylinders_ms / point_planes_ms / metrics_ms are the durations of the jobs
+  // inside it (they overlap, so they do not sum to it - see PipelineTiming).
   impl.timing.map_build_ms = msSince(map_build_start);
 
 
-  // ---------------------------------------------------------------- cylinders
-  // Poles, trunks and pipes are extracted from the *target* cloud once, so every
-  // level (and every hypothesis refinement, and every source cloud registered
-  // against this map) shares the same models. Extraction needs the full-resolution target: a 0.25 m voxel
-  // slice of a single scan holds too few points to fit a circle.
-  std::vector<Cylinder>& cylinders = impl.cylinders;
-  if (config.use_cylinders && static_cast<int64_t>(target.cols()) >= config.min_cylinder_points) {
-    const auto start = std::chrono::steady_clock::now();
-    cylinders = extractCylinders(target, config.cylinder);
-    impl.timing.cylinders_ms = std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - start).count();
-  }
-
-  // ------------------------------------------------------------- point planes
-  // A k-NN plane index of the *target* cloud, built once: every level and every
-  // hypothesis refinement queries the same model. Unlike the voxel patches it
-  // does not depend on the pyramid at all, so in scan-to-map mode it costs one
-  // build per *map*, not one per scan.
-  PointPlaneIndex& point_planes = impl.point_planes;
-  if (config.use_point_planes && config.point_plane_weight > 0.0 &&
-      static_cast<int64_t>(target.cols()) >= config.min_point_plane_points) {
-    PointPlaneConfig pp = config.point_plane;
-    const auto start = std::chrono::steady_clock::now();
-    point_planes.build(target, pp);
-    impl.timing.point_planes_ms = std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - start).count();
-  }
-
-  // ------------------------------------------------------------ metric index
-  // The fitness score / inlier ratio query a k-NN tree over the (thinned)
-  // target. That is target-only work too, so it is built here instead of once
-  // per source cloud.
-  if (config.compute_fitness_metrics) {
-    const auto metric_start = clockNow();
-    if (target.cols() > config.max_metric_target_points) {
-      gridThin(target, nullptr, config.voxel_size * 0.5, config.max_metric_target_points,
-               impl.metric_target, nullptr);
-    } else {
-      impl.metric_target = target;
-    }
-    impl.metric_index.build(impl.metric_target);
-    impl.metric_index_ok = true;
-    impl.timing.metrics_ms = msSince(metric_start);
-  }
   return prepared;
 }
 
@@ -649,6 +665,8 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
     cfg.degeneracy_eigen_ratio = config.degeneracy_eigen_ratio;
     cfg.weak_eigen_ratio = config.weak_degeneracy_ratio;
     cfg.max_source_points = config.max_source_points;
+    cfg.prior_translation_weight = config.prior_translation_weight;
+    cfg.prior_rotation_weight = config.prior_rotation_weight;
   cfg.plane_fallback_weight = config.plane_fallback_weight;
     cfg.line_weight = config.line_weight;
     cfg.blob_weight = config.blob_weight;
@@ -761,6 +779,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.final_cost = reported_cost;
       report.correspondence_ratio = polished.correspondence_ratio;
       report.effective_points = polished.effective_points;
+      report.pose_stable = polished.pose_stable;
       out.reports[0] = report;
     } else {
       T = T_before;
@@ -834,6 +853,7 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
       report.final_cost = out.last.final_cost;
       report.correspondence_ratio = out.last.correspondence_ratio;
       report.effective_points = out.last.effective_points;
+      report.pose_stable = out.last.pose_stable;
       out.reports[static_cast<size_t>(l)] = report;
     }
     // The tight polish works on the pyramid's pose and on `out` (last result and
@@ -1018,9 +1038,17 @@ PipelineResult registerToMap(const PreparedMap& prepared, const Matrix3X& source
   result.degeneracy_eigenvalues = best_solver_result.degeneracy_eigenvalues;
   result.degeneracy_eigenvectors = best_solver_result.degeneracy_eigenvectors;
   result.num_weak = best_solver_result.num_weak;
+  // The gate keeps its strict form. Accepting a plateaud pose as "converged" was
+  // measured to be a bad trade: on the round-22 matrix it lifts valid from 14/28
+  // to 23/28, but three grossly wrong solves (yaw 90 deg = 1.57 m, yaw 30 deg +
+  // 2 m = 2.16 m, degenerate field = 73 mm) plateaud too and became valid, i.e.
+  // it trades a cosmetic false reject for a dangerous false accept. A plateau
+  // says the optimizer finished, not that it finished at the right place; that
+  // distinction is published as PipelineResult::pose_stable instead.
   result.valid = result.converged &&
                  result.effective_points >= config.min_correspondence_count &&
                  result.correspondence_ratio >= config.min_correspondence_ratio;
+  result.pose_stable = best_reports[0].pose_stable;
 
   // ---------------------------------------------------------------- metrics
   const auto metrics_start = clockNow();
@@ -1116,9 +1144,11 @@ PipelineResult align(const Matrix3X& target, const std::vector<double>* target_i
   result = registerToMap(prepared, source, source_intensity, initial_guess, config);
   const PipelineTiming& build = prepared.buildTiming();
   result.timing.map_build_ms += build.map_build_ms;
+  // Informational: the map-side jobs are individually timed, and they are already
+  // part of map_build_ms (they run in the same worker pool), so only the
+  // per-frame metrics are added to metrics_ms here.
   result.timing.cylinders_ms += build.cylinders_ms;
   result.timing.point_planes_ms += build.point_planes_ms;
-  result.timing.metrics_ms += build.metrics_ms;
   result.cylinder_ms = build.cylinders_ms;
   result.point_plane_ms = build.point_planes_ms;
   result.elapsed_ms = msSince(t_start);
